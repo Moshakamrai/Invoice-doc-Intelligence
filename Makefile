@@ -1,4 +1,4 @@
-.PHONY: up down reset logs test test-unit lint dataset bundle benchmark
+.PHONY: up down reset logs test test-unit test-eval lint dataset bundle benchmark
 
 up:
 	docker compose up --build -d
@@ -19,12 +19,16 @@ test:
 test-unit:
 	cd backend && pytest tests/unit -q
 
+test-eval:
+	pytest eval/tests -q
+
 lint:
 	cd backend && ruff check .
+	cd eval && ruff check . --config ../backend/pyproject.toml
 	cd frontend && npx tsc --noEmit
 
 dataset:
-	@echo "dataset generator not implemented yet (M2)"
+	python -m eval.generate_dataset --seed 42 --out data/eval
 
 bundle:
 	@echo "1000-page bundle generator not implemented yet (M15)"
