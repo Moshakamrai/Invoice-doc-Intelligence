@@ -3,11 +3,11 @@
 Claude Code updates this file at the end of every milestone. The owner reads it before each session.
 
 ## Current milestone
-M2 (M1 complete)
+M3 (M1, M2 complete)
 
 ## Milestones
 - [x] M1 Skeleton: compose, config, models, Alembic 0001, health/ready, Celery queues, Next.js shell + proxy, Makefile
-- [ ] M2 Eval dataset generator v1 (§17), small mode for tests
+- [x] M2 Eval dataset generator v1 (§17), small mode for tests
 - [ ] M3 Ingestion gatekeeper + upload/list/get/delete API (§3, §11)
 - [ ] M4 Pipeline fan-out + page extraction Tier 1/2 + SSE progress + page image endpoint (§2, §4, §12)
 - [ ] M5 Segmentation + heuristic extraction + grounding + bbox + confidence (§5, §6.2, §6.4, §6.5)
@@ -30,12 +30,18 @@ M2 (M1 complete)
 | 2026-12-05 | Pinned package versions resolved by actually downloading from PyPI/npm (`pip download`, `npm view`) rather than recalled from training data | Training-data version guesses were stale/wrong twice during this build (pytest, ruff, httpx, typescript) and would have produced an unreproducible requirements.txt | Guess latest versions from memory (rejected: proven unreliable live) |
 | 2026-12-05 | `node:24-slim`'s built-in `node` user (uid/gid 1000) reused in the frontend Dockerfile instead of creating a new `app` user | The base image already reserves gid 1000; creating a second group at the same gid fails the build | Pick an arbitrary unused uid/gid (works, but reusing the image's own convention is simpler and more standard) |
 | 2026-12-05 | Celery task-to-queue routing moved from `@task(queue=...)` to a central `task_routes` dict in `celery_app.py` | `queue=` kwarg on `@task` is deprecated in Celery 5.7 in favor of `task_routes`; avoids a deprecation warning now that will become a hard break later | Leave `queue=` kwarg (rejected: deprecated, noisy test output) |
+| 2026-12-05 | Playwright added as an `eval/requirements.txt`-only dependency (never in backend/frontend images) for HTML->PDF invoice rendering | Produces realistic, professional-looking invoices from simple HTML/CSS templates with far less code per template than direct PDF drawing (ReportLab-style coordinate placement); explicitly scoped to eval tooling so it never affects the product's dependency surface | ReportLab direct PDF drawing (rejected: much more code per layout, no browser dependency but also no real benefit here since this never ships in a container) |
+| 2026-12-05 | `page_count` on generated invoice labels is read back from the actual rendered PDF (`pymupdf.open(...).page_count`) after rendering, never pre-computed from a guess | First implementation hardcoded `page_count=2` whenever `multi_page=True`, but 6 line items don't actually overflow an A4 page — the label would have silently lied about the file. Bumped to 40 line items (verified to force a real second page) and made the label always match reality | Trust the generator's guess (rejected: found to be wrong in testing) |
+| 2026-12-05 | `xlwt` (not openpyxl) used to write the `.xls` corrupt/legacy-format fixture | openpyxl can only write `.xlsx`; `xlwt` is the standard pure-Python library for the legacy binary format, verified to round-trip correctly with `xlrd` | pandas `to_excel` with a different engine (same underlying limitation — still needs xlwt for .xls) |
 
 ## Known limitations
 - No pipeline logic yet (ingest, OCR, extraction, validation, search) — M1 is skeleton only, by design.
 - Frontend is a placeholder page; real dashboard/inspector/search UI land in M11-M13.
-- `make dataset` / `make bundle` / `make benchmark` are explicit "not yet implemented" placeholders (M2/M15), not silent no-ops.
+- `make bundle` / `make benchmark` are explicit "not yet implemented" placeholders (M15), not silent no-ops. `make dataset` is now implemented (M2).
+- `--bundle` (1,000-page PDF + ledger with planted discrepancies) is accepted by `generate_dataset.py` but raises `NotImplementedError` pointing at M15 — deferred on purpose per the Playbook, since there's no ingestion pipeline yet to validate it against.
 - Ollama not yet installed on the host; `LLM_PROVIDER=none` is the only exercised mode so far. Will be set up at M6.
+- `make` is not installed on this Windows host (Git Bash has no `make` on PATH). Every Makefile target was verified by running its underlying command directly instead. Install GNU Make (e.g. via Chocolatey/Scoop) or develop inside WSL2 Ubuntu (per the Playbook's own recommendation) to use `make` directly.
+- The eval dataset's scanned-document degradation (rotation/blur/noise/JPEG recompression/contrast) is deliberately mild — real scans can be considerably worse (heavier skew, lower resolution, visible compression artifacts). If OCR accuracy in M4/M5 looks too easy on this dataset, revisit `eval/degrade.py`'s parameter ranges before trusting the numbers.
 
 ## Owner notes (plain-language "how it works", one block per milestone)
 
@@ -86,3 +92,69 @@ have been visible from `docker compose ps` alone — the containers were all "he
 in two of three cases. The lesson applied going forward: always confirm application
 *state* (query the actual tables, not just the healthcheck) before calling a milestone
 done.
+
+### M2 — Evaluation dataset generator
+This milestone builds no product code at all — it's offline tooling (`eval/`) that
+produces test fixtures with *known correct answers*, so every later milestone (the
+real extraction pipeline) has something concrete to check itself against instead of
+guessing whether a result looks right.
+
+The core idea: `labels.json` is the ground truth, written and Pydantic-validated
+*before* any file exists (SPEC's "ground truth first" principle). Every invoice gets
+a data record first (`eval/invoice_data.py`: internally-consistent amounts, unless
+deliberately broken), and only then does a file get rendered from that record — so a
+generated PDF and its label can never disagree about what the right extraction result
+should be.
+
+Five HTML/CSS templates (`eval/templates/`) are rendered to real digital PDFs with
+Playwright's headless Chromium (`eval/render_pdf.py`) — genuinely distinct visual
+layouts (table vs. flex vs. monospace-receipt styles, different label wording like
+"Total Due" vs. "Balance Due" vs. "Grand Total") so the heuristic extractor being
+built in M5 has to handle real variety, not one fixed format. Templates A-C are the
+"dev" split used while building heuristics; D-E are held out as the "test" split so
+headline accuracy numbers in the eventual eval report mean something.
+
+A sample of the digital PDFs gets degraded into "scanned" look-alikes
+(`eval/degrade.py`): rasterize to an image, rotate 1-5°, blur, add noise, recompress
+as low-quality JPEG, reduce contrast — then save as PDF, PNG, JPG, or multi-frame
+TIFF. This is what will exercise the OCR path (Tier 2) in M4.
+
+Spreadsheets (`eval/spreadsheets.py`) produce a 3-sheet XLSX ledger (AP Ledger /
+Caregiver Timesheets / Billing Summary, matching the eventual seed-data shape), a
+legacy `.xls`, and three CSV encodings (UTF-8, Latin-1, semicolon-delimited) — the
+real-world messiness spreadsheet parsing has to survive.
+
+The corrupt-file set (`eval/corrupt_set.py`) builds exactly the 8 fixtures the
+gatekeeper (M3) needs to prove it rejects correctly: zero-byte file, truncated PDF,
+random bytes named `.pdf`, a real password-protected PDF, a text file lying about
+being a `.png`, an empty CSV, a zip with its central directory chopped off (invalid
+XLSX), and a real `.docx` (correctly-formed but an unsupported type). Each one was
+individually verified to actually fail the way its label claims — not just "created",
+but opened the way the real gatekeeper will open it and confirmed it raises/rejects.
+
+**Bugs found and fixed while building this:**
+1. A Python string-escaping mishap left two literal `\x01` control bytes inside
+   `invoice_data.py`'s EU-number-format conversion function (in place of intended
+   empty-string literals), silently breaking `str.maketrans` into producing garbage
+   like `.1.2.3.4.,.5.6.` instead of `1.234,56`. Caught only because the EU-format
+   edge case's rendered output was manually inspected rather than assumed correct
+   from the code reading "plausible." Fixed with a direct byte-level patch plus a
+   whole-file scan for any other hidden control characters before moving on.
+2. `Page.set_content(html, base_url=...)` doesn't exist in the installed Playwright
+   version (I guessed the parameter name rather than checking) — the HTML templates'
+   `@import url('base.css')` needs a real page navigation to resolve relative paths.
+   Fixed by writing the rendered HTML to a temp file next to the templates and using
+   `page.goto(file_uri)` instead of `set_content`.
+3. `multi_page=True` initially set the label's `page_count=2` as a flat assumption,
+   but the actual line-item count (6) wasn't enough to overflow a real A4 page in any
+   template — the file would have been 1 page while the label claimed 2. Fixed by
+   bumping to 40 line items (verified to force a real second page) and by having the
+   orchestrator (`generate_dataset.py`) read the true page count back from the
+   rendered PDF rather than trust any precomputed guess, for every invoice.
+
+**Why this matters**: this dataset is the only way later milestones' accuracy numbers
+mean anything. A labels.json that's wrong, or a "scanned" fixture that's actually
+still perfectly OCR-able, would make the eventual evaluation report (deliverable #7)
+dishonest without anyone noticing. Every generator component was visually or
+programmatically checked against its own output, not just assumed correct because the
+code looked right.

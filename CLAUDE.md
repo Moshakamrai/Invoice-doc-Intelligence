@@ -48,7 +48,8 @@ make reset         # down -v, wipe data, up again (fresh seed)
 make logs          # follow backend + workers
 make test          # backend unit + integration tests (needs compose postgres/redis)
 make test-unit     # fast unit tests, no docker
-make lint          # ruff + tsc --noEmit
+make test-eval     # eval dataset generator tests (~15s, Playwright)
+make lint          # ruff (backend + eval) + tsc --noEmit
 make dataset       # generate eval dataset (data/eval)
 make bundle        # generate the 1,000-page bundle + ledger
 make benchmark     # run eval against the running stack -> docs/evaluation_report.md

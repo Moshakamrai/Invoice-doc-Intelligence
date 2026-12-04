@@ -70,3 +70,83 @@ this whole project (CLAUDE.md: "Never claim done without evidence").
 ### Not done in this milestone (by design)
 No pipeline, extraction, validation, or real UI — M1 is scaffolding only, per the
 approved plan and PROGRESS.md "Known limitations".
+
+## M2 — Evaluation dataset generator
+
+### Tools used
+Claude Code (Sonnet 5), same setup as M1.
+
+### Prompts used (paraphrased, in order)
+1. "go ahead" — authorized continuing to M2 after the M1 summary. Per the working
+   workflow, this triggered plan mode again: full plan written (directory layout,
+   library choices, pushback on spec risks), with two clarifying questions asked and
+   answered before the plan was finalized (HTML+Playwright vs. direct PDF drawing for
+   templates; whether Playwright as a new, non-stack-pinned dependency was acceptable
+   as an eval-only dev dependency — both resolved in favor of Playwright, eval-only,
+   never in product Docker images).
+
+### What the AI produced
+- `eval/labels_schema.py`: Pydantic v2 ground-truth models (`InvoiceLabel`,
+  `LineItemLabel`, `SpreadsheetInvoiceLabel`, `CorruptFileLabel`, `DatasetLabels`).
+- `eval/invoice_data.py`: deterministic invoice data generator — normal invoices,
+  7 labeled edge cases (missing tax/customer/invoice number, multi-page line items,
+  credit note, EU number format, prompt injection), 3 planted validation errors
+  (line-item math, subtotal, total mismatch), duplicate-invoice generation.
+- 5 genuinely distinct HTML/CSS invoice templates (`eval/templates/`) and
+  `eval/render_pdf.py` (Jinja2 + Playwright headless Chromium -> real digital PDFs).
+- `eval/degrade.py`: scanned-document simulation (rasterize, rotate, blur, noise,
+  JPEG recompress, reduce contrast) outputting PDF/PNG/JPG/multi-frame TIFF.
+- `eval/spreadsheets.py`: 3-sheet XLSX ledger, legacy `.xls`, 3 CSV encodings.
+- `eval/corrupt_set.py`: the 8 corrupt/edge files SPEC §17 lists, each verified to
+  actually trigger its claimed failure mode (not just "created").
+- `eval/generate_dataset.py`: CLI orchestrator (`--seed`, `--small`, `--out`;
+  `--bundle` explicitly raises `NotImplementedError` pointing at M15).
+- 19 tests across `eval/tests/`: schema validation (valid round-trip, rejects bad
+  data), determinism (same seed -> byte-identical labels.json), every generated file
+  format actually opens and matches its label, every corrupt file actually fails the
+  way the real gatekeeper will encounter it.
+- Package versions for 5 new libraries (playwright, jinja2, faker, xlwt, pikepdf
+  considered-then-rejected, filetype, pymupdf) resolved by `pip download` against the
+  live PyPI index, not recalled — PyMuPDF in particular recently reset its versioning
+  from the 1.2x.x series to 2.x (`pymupdf==2.2` is genuinely latest, not a typo), which
+  training-data recall would almost certainly have gotten wrong.
+
+### What the human (owner) should verify independently
+- Open 3-5 generated invoice PDFs yourself (`data/eval/invoices/digital/*.pdf`) and a
+  few scanned variants (`data/eval/invoices/scanned/*`) — confirm they look like
+  real invoices and real (if mild) scans, not just that the code runs.
+- Read `eval/invoice_data.py`'s edge-case and planted-error branches end to end —
+  you'll want to explain in an interview exactly how a "duplicate invoice" or a
+  "subtotal mismatch" fixture is constructed and why the expected rule code follows.
+- Decide, once M4/M5's OCR is built, whether `eval/degrade.py`'s degradation
+  parameters are harsh enough — flagged in PROGRESS.md as deliberately mild for now.
+
+### Bugs found during this milestone (see PROGRESS.md "Owner notes" for full detail)
+1. A string-escaping mishap left two literal `\x01` bytes inside
+   `invoice_data.py`'s EU-number-format function in place of intended empty-string
+   literals, silently corrupting the output (`str.maketrans` logic was also wrong on
+   its own merits — fixed to a clean two-character swap). Caught by actually printing
+   and reading the rendered value, not by assuming the code was correct as written.
+2. `Page.set_content(html, base_url=...)` was called with a parameter that doesn't
+   exist on the installed Playwright version — guessed rather than checked. Fixed by
+   writing rendered HTML to a temp file and using `page.goto(file://...)` so the
+   template's relative `@import url('base.css')` resolves correctly.
+3. `multi_page=True` set a label's `page_count=2` as a flat assumption while the
+   actual content (6 line items) didn't overflow a real page — the file and its own
+   label would have disagreed. Fixed by generating enough line items to force a real
+   second page (verified: 40 items -> genuinely 2 PDF pages) and by having the CLI
+   orchestrator always read the true page count back from the rendered file rather
+   than trust any precomputed number, for every invoice.
+
+All three were caught by actually running the code and inspecting its real output
+(rendered PDFs opened and read, generated images viewed, page counts checked against
+files on disk) rather than trusting that code which reads correctly must behave
+correctly — consistent with the M1 lesson and CLAUDE.md's "never claim done without
+evidence."
+
+### Not done in this milestone (by design)
+`--bundle` (1,000-page PDF + ledger.xlsx with planted discrepancies) is accepted as a
+CLI flag but intentionally not implemented — it raises `NotImplementedError` with a
+message pointing at M15, per the Playbook's own sequencing ("`--bundle` can land in
+M15"). There is no ingestion pipeline yet to meaningfully validate a 1,000-page bundle
+against, so building it now would be unverifiable, premature work.
