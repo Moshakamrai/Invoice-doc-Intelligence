@@ -1,0 +1,46 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  @import url('base.css');
+  .banner { background: #065f46; color: white; padding: 16px 20px; display: flex; justify-content: space-between; }
+  .banner .company { font-size: 19px; font-weight: bold; }
+  .sub-banner { display: flex; justify-content: space-between; padding: 10px 20px; background: #d1fae5; font-size: 11px; }
+  .content { padding: 20px; }
+  table.items th { background: #065f46; color: white; }
+  table.items tr:nth-child(odd) { background: #ecfdf5; }
+  .totals { margin-top: 14px; margin-left: auto; width: 260px; border: 1px solid #065f46; }
+  .totals td { padding: 6px 10px; }
+  .totals .final { background: #065f46; color: white; font-weight: bold; }
+</style>
+</head>
+<body>
+  <div class="banner">
+    <div class="company">{{ supplier_name }}</div>
+    <div>{{ "CREDIT NOTE" if is_credit_note else "TAX INVOICE" }}</div>
+  </div>
+  <div class="sub-banner">
+    <div>{{ "Invoice No: " ~ invoice_number if invoice_number else "Invoice No: (unassigned)" }}</div>
+    <div>Billing Date: {{ invoice_date }}</div>
+  </div>
+  <div class="content">
+    <div>Client: {{ customer_name if customer_name else "Walk-in / unspecified" }}</div>
+
+    <table class="items" style="margin-top: 14px;">
+      <thead><tr><th>Description</th><th>Qty</th><th>Unit Price</th><th>Amount</th></tr></thead>
+      <tbody>
+        {% for item in line_items %}
+        <tr><td>{{ item.description }}</td><td>{{ item.quantity }}</td><td>{{ item.unit_price }}</td><td>{{ item.line_total }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+
+    <table class="totals">
+      <tr><td>{{ subtotal_label }}</td><td>{{ subtotal_str }}</td></tr>
+      {% if tax_str %}<tr><td>{{ tax_label }}</td><td>{{ tax_str }}</td></tr>{% endif %}
+      <tr class="final"><td>{{ total_label }}</td><td>{{ total_str }}</td></tr>
+    </table>
+  </div>
+</body>
+</html>

@@ -1,0 +1,56 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  @import url('base.css');
+  body { font-family: 'Courier New', monospace; }
+  .header { display: flex; justify-content: space-between; align-items: flex-start; }
+  .title { font-size: 18px; font-weight: bold; }
+  .company { text-align: right; font-size: 13px; }
+  .divider { border-top: 1px dashed #333; margin: 14px 0; }
+  .row { display: flex; justify-content: space-between; padding: 3px 0; }
+  .row.header-row { font-weight: bold; border-bottom: 1px solid #333; }
+  .label { color: #444; }
+  .totals-block { margin-top: 14px; width: 280px; margin-left: auto; }
+  .totals-block .row.final { font-weight: bold; border-top: 2px solid black; padding-top: 6px; }
+</style>
+</head>
+<body>
+  <div class="header">
+    <div>
+      <div class="title">RECEIPT / INVOICE</div>
+      {% if invoice_number %}<div class="label">No. {{ invoice_number }}</div>{% endif %}
+      <div class="label">{{ invoice_date }}</div>
+    </div>
+    <div class="company">{{ supplier_name }}</div>
+  </div>
+
+  {% if is_credit_note %}<div class="credit-note-badge">CREDIT NOTE</div>{% endif %}
+
+  <div class="divider"></div>
+  <div class="label">Customer: {{ customer_name if customer_name else "(not specified)" }}</div>
+  <div class="divider"></div>
+
+  <div class="row header-row">
+    <span style="width: 45%">Item</span>
+    <span style="width: 15%">Qty</span>
+    <span style="width: 20%">Price</span>
+    <span style="width: 20%">Amount</span>
+  </div>
+  {% for item in line_items %}
+  <div class="row">
+    <span style="width: 45%">{{ item.description }}</span>
+    <span style="width: 15%">{{ item.quantity }}</span>
+    <span style="width: 20%">{{ item.unit_price }}</span>
+    <span style="width: 20%">{{ item.line_total }}</span>
+  </div>
+  {% endfor %}
+
+  <div class="totals-block">
+    <div class="row"><span>{{ subtotal_label }}</span><span>{{ subtotal_str }}</span></div>
+    {% if tax_str %}<div class="row"><span>{{ tax_label }}</span><span>{{ tax_str }}</span></div>{% endif %}
+    <div class="row final"><span>{{ total_label }}</span><span>{{ total_str }}</span></div>
+  </div>
+</body>
+</html>

@@ -1,0 +1,66 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  @import url('base.css');
+  .header { display: flex; justify-content: space-between; border-bottom: 3px solid #1e3a8a; padding-bottom: 12px; }
+  .company { font-size: 20px; font-weight: bold; color: #1e3a8a; }
+  .meta { text-align: right; font-size: 12px; }
+  .parties { display: flex; justify-content: space-between; margin: 20px 0; }
+  .party-block { width: 45%; }
+  .party-label { font-weight: bold; color: #555; font-size: 10px; text-transform: uppercase; }
+  table.items { margin-top: 16px; }
+  table.items th { background: #1e3a8a; color: white; }
+  table.items tr:nth-child(even) { background: #f3f4f6; }
+  .totals { margin-top: 12px; margin-left: auto; width: 260px; }
+  .totals td { padding: 4px 8px; }
+  .totals .grand { font-weight: bold; font-size: 14px; border-top: 2px solid #1e3a8a; }
+</style>
+</head>
+<body>
+  <div class="header">
+    <div class="company">{{ supplier_name }}</div>
+    <div class="meta">
+      <div><strong>INVOICE</strong></div>
+      {% if invoice_number %}<div>Invoice #: {{ invoice_number }}</div>{% endif %}
+      <div>Date: {{ invoice_date }}</div>
+    </div>
+  </div>
+
+  {% if is_credit_note %}<div class="credit-note-badge">CREDIT NOTE</div>{% endif %}
+
+  <div class="parties">
+    <div class="party-block">
+      <div class="party-label">From</div>
+      <div>{{ supplier_name }}</div>
+    </div>
+    <div class="party-block">
+      <div class="party-label">Bill To</div>
+      <div>{{ customer_name if customer_name else "" }}</div>
+    </div>
+  </div>
+
+  <table class="items">
+    <thead>
+      <tr><th>Description</th><th>Qty</th><th>Unit Price</th><th>Line Total</th></tr>
+    </thead>
+    <tbody>
+      {% for item in line_items %}
+      <tr>
+        <td>{{ item.description }}</td>
+        <td>{{ item.quantity }}</td>
+        <td>{{ item.unit_price }}</td>
+        <td>{{ item.line_total }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <table class="totals">
+    <tr><td>{{ subtotal_label }}</td><td>{{ subtotal_str }}</td></tr>
+    {% if tax_str %}<tr><td>{{ tax_label }}</td><td>{{ tax_str }}</td></tr>{% endif %}
+    <tr class="grand"><td>{{ total_label }}</td><td>{{ total_str }}</td></tr>
+  </table>
+</body>
+</html>

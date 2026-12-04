@@ -1,0 +1,46 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  @import url('base.css');
+  body { font-family: 'Trebuchet MS', sans-serif; }
+  .header { border-left: 6px solid #7c2d12; padding-left: 14px; margin-bottom: 18px; }
+  .company { font-size: 20px; font-weight: bold; color: #7c2d12; }
+  .doc-label { font-size: 12px; color: #555; }
+  .kv-line { display: flex; gap: 24px; font-size: 11px; margin: 10px 0 18px 14px; }
+  table.items { font-size: 11px; }
+  table.items thead td { font-weight: bold; border-bottom: 2px solid #7c2d12; }
+  table.items tbody tr td { border-bottom: 1px solid #eee; }
+  .totals { margin-top: 16px; margin-left: auto; width: 240px; }
+  .totals .line { display: flex; justify-content: space-between; padding: 3px 0; }
+  .totals .final { font-weight: bold; color: #7c2d12; border-top: 2px solid #7c2d12; margin-top: 4px; padding-top: 6px; }
+</style>
+</head>
+<body>
+  <div class="header">
+    <div class="company">{{ supplier_name }}</div>
+    <div class="doc-label">{{ "Credit Memo" if is_credit_note else "Invoice Statement" }}</div>
+  </div>
+  <div class="kv-line">
+    <div>Document #: {{ invoice_number if invoice_number else "-" }}</div>
+    <div>Date Issued: {{ invoice_date }}</div>
+    <div>Served To: {{ customer_name if customer_name else "-" }}</div>
+  </div>
+
+  <table class="items">
+    <thead><tr><td>Particulars</td><td>Qty</td><td>Rate</td><td>Sub Total</td></tr></thead>
+    <tbody>
+      {% for item in line_items %}
+      <tr><td>{{ item.description }}</td><td>{{ item.quantity }}</td><td>{{ item.unit_price }}</td><td>{{ item.line_total }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <div class="totals">
+    <div class="line"><span>{{ subtotal_label }}</span><span>{{ subtotal_str }}</span></div>
+    {% if tax_str %}<div class="line"><span>{{ tax_label }}</span><span>{{ tax_str }}</span></div>{% endif %}
+    <div class="line final"><span>{{ total_label }}</span><span>{{ total_str }}</span></div>
+  </div>
+</body>
+</html>
