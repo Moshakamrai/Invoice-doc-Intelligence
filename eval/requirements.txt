@@ -1,0 +1,25 @@
+# Eval dataset / benchmark tooling only. Never imported by backend/app/ and
+# never baked into the backend/frontend/worker Docker images — this installs
+# on the host (or in CI) to produce files under data/eval/. Pinned per
+# CLAUDE.md; versions resolved from PyPI at the time of writing, not guessed.
+
+# --- Document generation / rendering ---------------------------------------
+playwright==1.65.3      # HTML -> PDF rendering for the 5 invoice templates
+jinja2==3.1.6           # template engine for the HTML layouts
+faker==40.69.0          # seeded fake supplier/customer names, addresses
+
+# --- Document processing (mirrors backend/requirements.txt pins) -----------
+pymupdf==2.2            # rasterize PDF pages for scanned variants + corrupt-set PDFs
+opencv-python-headless==5.1.0.95
+pillow==13.0.0
+pandas==3.1.2
+openpyxl==3.1.5
+xlrd==2.0.2             # reads .xls (used by tests to verify generated files)
+xlwt==1.3.0             # writes .xls (openpyxl/xlrd cannot write the old format)
+filetype==1.2.0         # magic-byte detection for corrupt/edge-case test files
+
+# --- Shared with backend ------------------------------------------------------
+pydantic==2.14.4
+
+# --- Test running --------------------------------------------------------------
+pytest==9.2.0
