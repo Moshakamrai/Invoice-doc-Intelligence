@@ -1,0 +1,29 @@
+# Pinned per CLAUDE.md ("pin every version"). Resolved against PyPI latest
+# at time of writing. Update deliberately, not via floating ranges.
+
+# --- Web framework ---------------------------------------------------------
+fastapi==0.165.1
+uvicorn[standard]==0.55.0
+pydantic==2.14.4
+pydantic-settings==2.16.4
+sse-starlette==3.7.1
+
+# --- Database ----------------------------------------------------------------
+sqlalchemy==2.0.59
+alembic==1.20.1
+asyncpg==0.32.0
+psycopg[binary]==3.3.9
+
+# --- Queue ---------------------------------------------------------------------
+celery==5.7.0
+redis==8.2.0
+
+# --- Reliability / observability ------------------------------------------------
+tenacity==9.2.1
+structlog==26.1.0
+
+# --- Dev / test -------------------------------------------------------------------
+pytest==9.2.0
+pytest-asyncio==1.5.0
+httpx==0.29.0
+ruff==0.17.6
