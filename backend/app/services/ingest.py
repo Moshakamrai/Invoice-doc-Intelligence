@@ -12,7 +12,6 @@ import hashlib
 import shutil
 import uuid
 import zipfile
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -280,10 +279,13 @@ async def ingest_document(
     upload: UploadFile,
     batch_id,
     settings: Settings,
-    enqueue_process: Callable[[str], None],
 ) -> Document:
     """Runs the full gatekeeper for one uploaded file and persists the
-    resulting `documents` row (accepted or rejected)."""
+    resulting `documents` row (accepted or rejected). Does not enqueue
+    pipeline processing itself -- the caller must do that only after
+    committing, since the Celery worker reads via a separate connection
+    and must not see a document_id before Postgres does (verified live:
+    dispatching here raced the commit and silently dropped every job)."""
     max_bytes = settings.max_file_mb * 1024 * 1024
     filename = upload.filename or "unknown"
     mime_type = upload.content_type or "application/octet-stream"
@@ -353,6 +355,4 @@ async def ingest_document(
         total_pages=validation.total_pages,
     )
     notes = "EXTENSION_MISMATCH" if extension_mismatch(filename, file_kind) else None
-    doc = await _persist(session, doc, "INGESTED", notes)
-    enqueue_process(str(doc.id))
-    return doc
+    return await _persist(session, doc, "INGESTED", notes)

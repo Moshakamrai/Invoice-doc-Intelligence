@@ -5,6 +5,7 @@ from fastapi import FastAPI
 from redis.asyncio import Redis
 from sqlalchemy import text
 
+from app.api.batches import router as batches_router
 from app.api.documents import router as documents_router
 from app.config import get_settings
 from app.database import async_engine
@@ -45,6 +46,7 @@ def create_app() -> FastAPI:
         return {"status": "ok" if all_ready else "not_ready", "checks": checks}
 
     app.include_router(documents_router)
+    app.include_router(batches_router)
 
     return app
 

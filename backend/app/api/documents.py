@@ -1,31 +1,34 @@
-"""Document upload/list/get/delete endpoints (SPEC §11, subset built in M3)."""
+"""Document upload/list/get/delete/pages/stream endpoints (SPEC §11)."""
 
 import uuid
 from pathlib import Path
 
+import pymupdf
 from fastapi import APIRouter, Depends, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from redis.asyncio import Redis
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sse_starlette.sse import EventSourceResponse
 
 from app.api.deps import require_api_key
 from app.config import Settings, get_settings
-from app.database import get_async_session
-from app.models import Document
+from app.database import AsyncSessionLocal, get_async_session
+from app.models import Document, DocumentPage
 from app.schemas import (
     DocumentDetail,
     DocumentListItem,
     DocumentListResponse,
+    DocumentPageDetail,
     DocumentUploadResult,
     UploadBatchResponse,
 )
 from app.services.ingest import ingest_document
+from app.services.progress import get_snapshot
+from app.services.sse import document_progress_events
 from app.workers.tasks import process_document
 
 router = APIRouter(prefix="/api/documents", tags=["documents"], dependencies=[Depends(require_api_key)])
-
-
-def _enqueue(document_id: str) -> None:
-    process_document.delay(document_id)
 
 
 def _not_found(document_id: uuid.UUID) -> HTTPException:
@@ -57,8 +60,9 @@ async def upload_documents(
 
     batch_id = uuid.uuid4()
     results: list[DocumentUploadResult] = []
+    to_enqueue: list[str] = []
     for upload in files:
-        doc = await ingest_document(session, upload, batch_id, settings, _enqueue)
+        doc = await ingest_document(session, upload, batch_id, settings)
         results.append(
             DocumentUploadResult(
                 document_id=doc.id,
@@ -68,7 +72,15 @@ async def upload_documents(
                 error_reason=doc.error_reason,
             )
         )
+        if doc.status == "QUEUED":
+            to_enqueue.append(str(doc.id))
     await session.commit()
+
+    # Dispatch only after commit: the worker reads via a separate sync
+    # connection and must not see a document_id before Postgres does.
+    for document_id in to_enqueue:
+        process_document.delay(document_id)
+
     return UploadBatchResponse(batch_id=batch_id, results=results)
 
 
@@ -136,3 +148,82 @@ async def delete_document(document_id: uuid.UUID, session: AsyncSession = Depend
             Path(storage_path).unlink(missing_ok=True)
 
     await session.commit()
+
+
+async def _get_document_or_404(document_id: uuid.UUID, session: AsyncSession) -> Document:
+    doc = await session.get(Document, document_id)
+    if doc is None:
+        raise _not_found(document_id)
+    return doc
+
+
+async def _get_page_or_404(
+    document_id: uuid.UUID, page_number: int, session: AsyncSession
+) -> DocumentPage:
+    stmt = select(DocumentPage).where(
+        DocumentPage.document_id == document_id, DocumentPage.page_number == page_number
+    )
+    page = (await session.execute(stmt)).scalar_one_or_none()
+    if page is None:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "code": "NOT_FOUND",
+                "message": "Page not found",
+                "details": {"document_id": str(document_id), "page_number": page_number},
+            },
+        )
+    return page
+
+
+@router.get("/{document_id}/pages/{page_number}", response_model=DocumentPageDetail)
+async def get_page(
+    document_id: uuid.UUID, page_number: int, session: AsyncSession = Depends(get_async_session)
+):
+    await _get_document_or_404(document_id, session)
+    page = await _get_page_or_404(document_id, page_number, session)
+    return DocumentPageDetail.model_validate(page)
+
+
+@router.get("/{document_id}/pages/{page_number}/image")
+async def get_page_image(
+    document_id: uuid.UUID, page_number: int, session: AsyncSession = Depends(get_async_session)
+):
+    document = await _get_document_or_404(document_id, session)
+    page = await _get_page_or_404(document_id, page_number, session)
+
+    if page.display_image_path and Path(page.display_image_path).exists():
+        return FileResponse(page.display_image_path, media_type="image/png")
+
+    # Digital pages have no preprocessed image yet -- render on first
+    # request and cache it so subsequent requests are free.
+    render_dir = Path(f"/data/renders/{document_id}")
+    render_dir.mkdir(parents=True, exist_ok=True)
+    render_path = render_dir / f"{page_number}.png"
+    if not render_path.exists():
+        pdf_doc = pymupdf.open(document.storage_path)
+        try:
+            pix = pdf_doc[page_number - 1].get_pixmap(dpi=150)
+            pix.save(str(render_path))
+        finally:
+            pdf_doc.close()
+    return FileResponse(render_path, media_type="image/png")
+
+
+@router.get("/{document_id}/stream")
+async def stream_document_progress(document_id: uuid.UUID):
+    # Deliberately not using the Depends(get_async_session) request-scoped
+    # session here: FastAPI keeps a yield-dependency's session open for the
+    # full response lifetime, and an SSE response can stay open for minutes.
+    # That held a DB transaction (and a pooled connection) open for the
+    # entire stream -- verified live (see PROGRESS.md M4 notes: a long-held
+    # "idle in transaction" session blocked other queries and looked like a
+    # stuck worker). Use a short-lived session that closes immediately
+    # after the one lookup, before the long-lived streaming phase begins.
+    async with AsyncSessionLocal() as session:
+        await _get_document_or_404(document_id, session)
+
+    settings = get_settings()
+    redis_client = Redis.from_url(settings.redis_url, decode_responses=True)
+    snapshot = get_snapshot(str(document_id))
+    return EventSourceResponse(document_progress_events(str(document_id), redis_client, snapshot))
