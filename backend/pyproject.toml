@@ -6,6 +6,11 @@ target-version = "py312"
 select = ["E", "F", "I", "UP", "B", "SIM"]
 ignore = []
 
+[tool.ruff.lint.flake8-bugbear]
+# fastapi.Depends() in an argument default is the required FastAPI pattern,
+# not the mutable-default-argument bug B008 otherwise correctly flags.
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Header"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"

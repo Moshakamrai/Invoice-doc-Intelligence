@@ -7,6 +7,7 @@ uvicorn[standard]==0.55.0
 pydantic==2.14.4
 pydantic-settings==2.16.4
 sse-starlette==3.7.1
+python-multipart==0.0.34   # required by FastAPI to parse multipart file uploads
 
 # --- Database ----------------------------------------------------------------
 sqlalchemy==2.0.59
@@ -21,6 +22,17 @@ redis==8.2.0
 # --- Reliability / observability ------------------------------------------------
 tenacity==9.2.1
 structlog==26.1.0
+
+# --- Document processing (gatekeeper, M3+) --------------------------------------
+# Versions match eval/requirements.txt where the same library is used there,
+# resolved against the real PyPI index (not recalled) in both places.
+pymupdf==2.2
+pillow==13.0.0
+openpyxl==3.1.5
+xlrd==2.0.2
+filetype==1.2.0
+pandas==3.1.2
+charset-normalizer==3.5.3
 
 # --- Dev / test -------------------------------------------------------------------
 pytest==9.2.0
