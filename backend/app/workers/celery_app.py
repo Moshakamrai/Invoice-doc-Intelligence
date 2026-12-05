@@ -29,6 +29,9 @@ celery_app.conf.update(
     task_routes={
         "ping_cpu": {"queue": QUEUE_CPU},
         "ping_io": {"queue": QUEUE_IO},
+        "process_document": {"queue": QUEUE_CPU},
+        "extract_page_batch": {"queue": QUEUE_CPU},
+        "after_pages": {"queue": QUEUE_CPU},
     },
     task_acks_late=True,
     task_reject_on_worker_lost=True,
@@ -39,4 +42,18 @@ celery_app.conf.update(
     result_serializer="json",
     timezone="UTC",
     enable_utc=True,
+    # SPEC §13: page-batch soft time limit 300s. Hard limit follows shortly
+    # after so a task that ignores the soft signal still gets killed.
+    task_soft_time_limit=300,
+    task_time_limit=330,
+    # Redis transport defaults to a 3600s visibility_timeout: a task that
+    # was delivered to a worker killed by SIGKILL (not a graceful shutdown)
+    # sits in "unacked" and is only redelivered after this timeout elapses,
+    # even though task_acks_late + task_reject_on_worker_lost are set.
+    # Verified live (M4 chaos test): `docker compose kill worker-cpu` mid-run
+    # left 2 extract_page_batch tasks unacked and NOT redelivered to a freshly
+    # restarted worker for 3600s minus elapsed time. Set this just above the
+    # hard task_time_limit so abandoned tasks recover promptly without
+    # risking a false redelivery of a task that is still legitimately running.
+    broker_transport_options={"visibility_timeout": 360},
 )

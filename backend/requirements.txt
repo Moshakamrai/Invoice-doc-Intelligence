@@ -34,6 +34,12 @@ filetype==1.2.0
 pandas==3.1.2
 charset-normalizer==3.5.3
 
+# --- OCR / preprocessing (pipeline, M4+) -----------------------------------------
+rapidocr==3.10.0
+onnxruntime==1.32.0
+opencv-python-headless==5.1.0.95
+pytesseract==0.3.13   # wraps the tesseract-ocr apt package installed in the Dockerfile
+
 # --- Dev / test -------------------------------------------------------------------
 pytest==9.2.0
 pytest-asyncio==1.5.0
