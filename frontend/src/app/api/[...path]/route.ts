@@ -18,7 +18,11 @@ const HOP_BY_HOP_HEADERS = new Set([
 
 async function proxy(request: Request, path: string[]): Promise<Response> {
   const incomingUrl = new URL(request.url);
-  const targetUrl = new URL(`/${path.join("/")}`, BACKEND_URL);
+  // Next.js's catch-all segment strips the /api prefix the route itself
+  // lives under, but the backend's routes are mounted at /api/* -- re-add
+  // it so e.g. /api/documents/{id} proxies to /api/documents/{id}, not
+  // /documents/{id} (which 404s).
+  const targetUrl = new URL(`/api/${path.join("/")}`, BACKEND_URL);
   targetUrl.search = incomingUrl.search;
 
   const headers = new Headers();
