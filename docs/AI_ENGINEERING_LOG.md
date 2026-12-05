@@ -150,3 +150,86 @@ CLI flag but intentionally not implemented — it raises `NotImplementedError` w
 message pointing at M15, per the Playbook's own sequencing ("`--bundle` can land in
 M15"). There is no ingestion pipeline yet to meaningfully validate a 1,000-page bundle
 against, so building it now would be unverifiable, premature work.
+
+## M3 — Ingestion gatekeeper + upload/list/get/delete API
+
+### Tools used
+Claude Code (Sonnet 5), same setup. Docker Desktop had stopped between sessions and
+was restarted at the start of this milestone.
+
+### Prompts used (paraphrased, in order)
+1. "yeah continue" (x2, across a context-compression boundary) — authorized
+   continuing to M3. Per the established workflow, this triggered plan mode: a full
+   plan written covering the gatekeeper's 9 validation steps, the API surface, and a
+   specific pushback on CLAUDE.md's "no fake results" rule as it applies to enqueuing
+   a not-yet-real pipeline task — resolved via a clarifying question (enqueue for
+   real, but the task body only does what's honestly true: mark PROCESSING, never
+   COMPLETED) before the plan was finalized.
+2. One mid-plan clarifying question on how backend unit tests should get access to
+   M2's corrupt-file fixtures without creating a cross-package dependency between
+   `backend/` and `eval/` — resolved in favor of pre-generating the 8 files once into
+   `backend/tests/fixtures/corrupt/` and committing them (they're a few KB total).
+
+### What the AI produced
+- `backend/app/services/ingest.py`: the gatekeeper — streaming SHA-256 hash with a
+  size limit enforced mid-stream, magic-byte type detection (`filetype`), per-type
+  cheap-open validation (PyMuPDF for PDF, Pillow for images, openpyxl for XLSX, xlrd
+  for XLS, charset-normalizer + a hardened CSV sniff check for CSV), duplicate
+  detection, content-addressed storage, and full audit logging.
+- `backend/app/workers/tasks.py`: added `process_document`, enqueued for real on every
+  accepted upload but scoped honestly (marks PROCESSING, logs that the real pipeline
+  isn't built yet, never fakes COMPLETED).
+- `backend/app/api/documents.py` + `deps.py` + `schemas.py`: upload/list/get/delete
+  routes (SPEC §11 subset), constant-time API-key auth, Pydantic request/response
+  models. First use of FastAPI's `include_router` pattern in this codebase.
+- 8 new pinned dependencies in `backend/requirements.txt` (pymupdf, pillow, openpyxl,
+  xlrd, filetype, pandas, charset-normalizer, python-multipart), reusing the exact
+  versions already verified live in M2's `eval/requirements.txt` where the same
+  library is used in both places.
+- 12 unit tests (`test_ingest.py`, against the 8 pre-generated corrupt fixtures plus
+  streaming-size-limit and extension-mismatch cases) and 6 integration tests
+  (`test_documents_api.py`, full round trip against the live compose stack).
+- A `tool.ruff.lint.flake8-bugbear.extend-immutable-calls` config addition so ruff's
+  B008 rule (correctly catches real mutable-default-argument bugs) doesn't also flag
+  FastAPI's required `Depends(...)`-in-defaults pattern as one.
+
+### What the human (owner) should verify independently
+- Read `backend/app/services/ingest.py`'s `ingest_document` function end to end — it
+  is the single most interview-relevant function in this milestone (it is, in effect,
+  the whole SPEC §3 gatekeeper in one place).
+- Re-run the curl commands in PROGRESS.md's M3 owner notes yourself against a fresh
+  `docker compose up` and read the actual JSON responses, not just trust "it passed."
+- Decide whether the CSV-sniffing fix (requiring 2+ consistent-field-count lines) is
+  strict enough, or whether a real multi-column CSV with only 1 data row would now be
+  wrongly rejected — worth testing by hand with a tiny edge-case file.
+
+### Bugs found during this milestone (see PROGRESS.md "Owner notes" for full detail)
+1. `csv.Sniffer().sniff()` alone misclassified a single line of plain English prose
+   as valid CSV (it just picks the most frequent candidate delimiter character,
+   without checking for actual tabular structure) — this silently *accepted* the
+   corrupt-set's `fake_image.png` as a valid file, the most dangerous kind of bug for
+   a gatekeeper to have. Fixed by requiring 2+ lines with a consistent, >1 field count
+   on the sniffed delimiter.
+2. `pymupdf.open(path)` infers file type from the filename extension when not given
+   an explicit hint; the gatekeeper's temp files are named `{uuid}.part`, which
+   PyMuPDF doesn't recognize, so every PDF validation silently mis-opened the file and
+   produced a misleading error ("as type part") instead of a real corruption
+   diagnosis. Caught by reading the actual curl response text, not just the HTTP
+   status code. Fixed with an explicit `filetype="pdf"` argument.
+3. The async database engine is a module-level singleton with pooled connections;
+   pytest-asyncio gives each test its own event loop by default, so a connection
+   opened in one test crashed when reused in the next ("attached to a different
+   loop"). Fixed with an autouse fixture that disposes the pool after every test.
+
+All three were caught by actually running the gatekeeper against real adversarial
+input (M2's corrupt-file set) and reading the real output — not by code review alone.
+Two of the three (#1 and #2) would have produced *wrong but plausible-looking*
+results if shipped, which is the specific failure mode this whole project's priority
+#2 ("it never invents values") exists to prevent — a gatekeeper that silently accepts
+bad input is the same category of problem as an extractor that silently invents a
+value.
+
+### Not done in this milestone (by design)
+Only the upload/list/get/delete subset of SPEC §11 — stream/pages/reprocess endpoints
+need the real pipeline from M4 and are explicitly out of scope here, per the
+Playbook's own M3 line.
