@@ -1,0 +1,42 @@
+[
+  {
+    "relative_path": "zero_byte.pdf",
+    "expected_status": "CORRUPTED",
+    "reason": "File is empty (0 bytes)"
+  },
+  {
+    "relative_path": "truncated.pdf",
+    "expected_status": "CORRUPTED",
+    "reason": "Truncated/malformed PDF"
+  },
+  {
+    "relative_path": "random_bytes.pdf",
+    "expected_status": "CORRUPTED",
+    "reason": "Not a valid PDF (magic bytes)"
+  },
+  {
+    "relative_path": "locked.pdf",
+    "expected_status": "FAILED",
+    "reason": "Password-protected PDF. Upload an unlocked copy."
+  },
+  {
+    "relative_path": "fake_image.png",
+    "expected_status": "FAILED",
+    "reason": "Unsupported file type (detected: text)"
+  },
+  {
+    "relative_path": "empty.csv",
+    "expected_status": "CORRUPTED",
+    "reason": "File is empty (0 bytes)"
+  },
+  {
+    "relative_path": "broken_zip.xlsx",
+    "expected_status": "CORRUPTED",
+    "reason": "Broken ZIP archive (not a valid XLSX)"
+  },
+  {
+    "relative_path": "unsupported.docx",
+    "expected_status": "FAILED",
+    "reason": "Unsupported file type (detected: DOCX)"
+  }
+]
