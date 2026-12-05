@@ -233,3 +233,120 @@ value.
 Only the upload/list/get/delete subset of SPEC §11 — stream/pages/reprocess endpoints
 need the real pipeline from M4 and are explicitly out of scope here, per the
 Playbook's own M3 line.
+
+## M4 — Pipeline fan-out, page extraction, tier routing, SSE progress
+
+### Tools used
+Claude Code (Sonnet 5), same setup. Docker Desktop needed several manual restarts
+across this milestone's sessions (the process died between sessions on this Windows
+host more than once).
+
+### Prompts used (paraphrased, in order)
+1. "yeah continue" / "yes" (across what the AI's own notes say was a context-
+   compression boundary) — authorized continuing to M4. Plan mode produced a plan
+   covering page-batch fan-out, tier routing, preprocessing, SSE progress, and 7
+   specific pushback points (RapidOCR's build-time model download, tesseract's OS
+   package dependency, chord size vs. SPEC's "no 1,000-member chord" warning, missing
+   Celery time limits, images/TIFFs skipping Tier 1 entirely, spreadsheets having no
+   "page" concept). Plan approved before any code was written.
+2. One AskUserQuestion exchange: whether to install tesseract and build the real
+   RapidOCR+pytesseract confidence cascade now, or defer pytesseract — user chose to
+   build the full cascade now.
+3. A second AskUserQuestion exchange, mid-testing: a synthetic PIL-drawn OCR test
+   fixture produced garbage text specifically *after* the real preprocessing
+   pipeline's median-blur step (thin synthetic strokes get eroded by blur in a way
+   real scanned documents' natural blur/noise doesn't reproduce) — user chose to
+   pre-generate and commit a realistic degraded fixture rather than keep tuning the
+   inline-generated one.
+
+### What the AI produced
+- `backend/app/services/preprocess.py`: grayscale → deskew (bounded correction, 0.5°
+  to 15°) → CLAHE → median-blur denoise, each step timed.
+- `backend/app/services/router_ocr.py`: per-page Tier 1 (digital text layer, PyMuPDF)
+  vs. Tier 2 (RapidOCR, with a pytesseract fallback tried only below a confidence
+  threshold) routing, bbox normalization to 0..1, reading-order text assembly.
+- `backend/app/services/progress.py` + `sse.py`: a Redis hash per document for cheap
+  polling plus pub/sub for live pushes; snapshot-first-then-live pattern so a late SSE
+  subscriber never misses the current state.
+- `backend/app/workers/tasks.py`: `extract_page_batch` (one Celery task per 20-page
+  batch, not per page — keeps a 1,000-page document's chord around 50 members, per
+  SPEC's explicit warning), `after_pages` chord callback, and a full rewrite of
+  `process_document` to actually dispatch the chord instead of M3's honest stub.
+- `backend/app/api/documents.py` + `batches.py`: page detail/image endpoints, and SSE
+  stream endpoints for both per-document and per-batch progress.
+- Dockerfile additions: `tesseract-ocr` apt package, and a build-time RapidOCR
+  warmup step against a tiny bundled image so the ONNX models are baked into the
+  image layer rather than fetched at container start (mirrors the existing fastembed
+  pattern CLAUDE.md already specifies for embeddings).
+- 16 new unit tests (deskew accuracy, text-quality scoring, bbox math, tier-routing
+  thresholds) and 6 integration tests against the live compose stack (100-page
+  all-digital PDF, OCR invoice-number recovery, mixed-tier routing within one
+  document, page-image serving, SSE monotonicity, upsert idempotency).
+- A scripted chaos test (`docker compose kill worker-cpu` mid-run on a 100-page
+  scanned PDF, then restart) proving the job still finishes with zero duplicate rows.
+
+### What the human (owner) should verify independently
+- Read `backend/app/workers/tasks.py`'s `extract_page_batch` and
+  `backend/app/api/documents.py`'s `upload_documents` together — the dispatch-ordering
+  bug below (the one that ate most of this milestone) is exactly the kind of thing an
+  interviewer could ask you to explain, and the fix is only a few lines once you see it.
+- Re-run the chaos test yourself: `docker compose kill worker-cpu`, watch
+  `processed_pages` stall, `docker compose up -d worker-cpu`, confirm it reaches
+  `COMPLETED` with no duplicate `document_pages` rows. Don't just trust this log.
+- Decide whether `broker_transport_options={"visibility_timeout": 360}` is the right
+  number for your real hardware — it was chosen to comfortably exceed one page-batch's
+  worst-case OCR time, not derived from a formula.
+
+### Bugs found during this milestone (see PROGRESS.md "Owner notes" for full detail)
+This milestone had an unusually long, real debugging arc — six distinct bugs, two of
+which actively misled the investigation into the others before being resolved.
+
+1. Redis's Celery transport's default 3600s `visibility_timeout` left a chaos-test
+   job stuck for most of an hour after a killed worker restarted, despite
+   `acks_late=True` + `task_reject_on_worker_lost=True` both being set. Fixed by
+   setting `visibility_timeout=360` explicitly.
+2. `processed_pages`/`failed_pages` were accumulated with `+=` per batch attempt,
+   double-counting after a kill-and-redelivery. Fixed by deriving both from a live
+   `COUNT(*)` against `document_pages` instead.
+3. RapidOCR's bbox quads are `numpy.float32`, not JSON-serializable — crashed the
+   `layout_blocks` JSONB write on the first real scanned-image upload. Fixed with
+   explicit `float(...)` casts.
+4. The Next.js API proxy had 404'd on every real `/api/*` call since M1 — Next.js's
+   catch-all route strips the `/api` segment from its own captured params, but the
+   backend mounts everything at `/api/*`. Invisible until this milestone because no
+   prior one had tested a real `/api`-prefixed call through the proxy. Fixed by
+   restoring the `/api` prefix when rebuilding the target URL.
+5. The SSE endpoint used `Depends(get_async_session)`, but FastAPI holds a
+   yield-dependency's session open for the entire response lifetime — for a streaming
+   SSE response, this leaked a pooled DB connection "idle in transaction" for minutes.
+   Found via `pg_stat_activity`. Fixed with a short-lived explicit session for just
+   the existence check.
+6. **The actual root cause of several documents getting stuck in `QUEUED` with zero
+   log lines anywhere**: `ingest_document()` called `process_document.delay(...)`
+   right after `session.flush()`, but the real `session.commit()` happened afterward,
+   once per request. The Celery worker reads via a separate sync DB connection and
+   could run the task before Postgres's commit was visible to it — `session.get(...)`
+   returned `None`, and the task silently returned in ~3ms on its first line, with no
+   exception and no chord ever dispatched. Fixed by deferring `.delay()` until after
+   `await session.commit()` succeeds.
+
+Bug #5 was real and worth fixing on its own, but turned out to be a *second*, separate
+bug from #6 — fixing #5 alone did not resolve the stuck-`QUEUED` symptom, which is part
+of why this took as long as it did. A `threading`/`asyncio` concurrency-race theory for
+#6 was pursued at length and ultimately debunked by reproducing the identical symptom
+with a plain sequential loop (which cannot race) — the real fix came only after
+directly inspecting the Celery broker's actual state (queue lengths, the unacked hash,
+active-task lists, all empty) instead of continuing to guess from symptoms alone.
+
+A seventh, smaller bug (`ocr_confidence`/`deskew_angle` serializing as JSON strings
+instead of numbers, from Pydantic's default `Decimal` handling) and an eighth (the
+SSE integration test's own event-parsing code assumed `\n\n` event delimiters, but
+`sse-starlette` actually emits `\r\n\r\n`) were found and fixed while getting the
+integration suite fully green after the real pipeline fix above.
+
+### Not done in this milestone (by design)
+`after_pages`' final-status rule (`FAILED`/`NEEDS_REVIEW`/`COMPLETED` from page
+success/failure alone) is an explicit interim placeholder — there's no segmentation,
+field extraction, or validation yet to base a real status on. Spreadsheets still get
+M3's honest `SPREADSHEET_PIPELINE_NOT_YET_IMPLEMENTED` stub; a "page" concept doesn't
+apply to them, and real parsing is M7's job.

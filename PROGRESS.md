@@ -3,13 +3,13 @@
 Claude Code updates this file at the end of every milestone. The owner reads it before each session.
 
 ## Current milestone
-M4 (M1, M2, M3 complete)
+M5 (M1-M4 complete)
 
 ## Milestones
 - [x] M1 Skeleton: compose, config, models, Alembic 0001, health/ready, Celery queues, Next.js shell + proxy, Makefile
 - [x] M2 Eval dataset generator v1 (§17), small mode for tests
 - [x] M3 Ingestion gatekeeper + upload/list/get/delete API (§3, §11)
-- [ ] M4 Pipeline fan-out + page extraction Tier 1/2 + SSE progress + page image endpoint (§2, §4, §12)
+- [x] M4 Pipeline fan-out + page extraction Tier 1/2 + SSE progress + page image endpoint (§2, §4, §12)
 - [ ] M5 Segmentation + heuristic extraction + grounding + bbox + confidence (§5, §6.2, §6.4, §6.5)
 - [ ] M6 LLM extractor + cascade gate + cost tracking (§6.1, §6.3)
 - [ ] M7 Spreadsheet pipeline (§7)
@@ -38,14 +38,26 @@ M4 (M1, M2, M3 complete)
 | 2026-12-05 | `csv.Sniffer().sniff()` output is cross-checked against actual multi-line, consistent field counts before trusting a file is CSV | Found live that `csv.Sniffer` alone happily calls a single line of plain English prose "comma-delimited" (it just picks the most frequent candidate character) — this misclassified the corrupt-set's `fake_image.png` (plain text) as a valid CSV and accepted it | Trust `csv.Sniffer().sniff()` alone per the SPEC's literal wording (rejected: proven to accept clearly-wrong input) |
 | 2026-12-05 | `pymupdf.open(path, filetype="pdf")` called with an explicit filetype hint rather than relying on extension inference | PyMuPDF infers type from the file extension when none is given; the gatekeeper's temp files are named `{uuid}.part`, an extension PyMuPDF doesn't recognize, so without the hint it silently mis-opened and produced a confusing "as type part" error message instead of a real PDF-corruption diagnosis | Rename temp files with a `.pdf` extension before validating (rejected: more complex, and the file's real kind isn't known for certain until after detection — passing the hint explicitly is simpler and more correct) |
 | 2026-12-05 | `ruff`'s B008 rule (no function calls in default arguments) configured with `extend-immutable-calls = ["fastapi.Depends", "fastapi.Header"]` rather than disabling B008 globally | `Depends(...)` in a FastAPI route signature is the required, standard pattern, not the mutable-default-argument bug B008 exists to catch; the `extend-immutable-calls` option is ruff's own documented escape hatch for exactly this case | Add `"B008"` to the global ignore list (rejected: would also silence genuine mutable-default-argument bugs elsewhere in the codebase) |
+| 2026-12-05 | Page-batch work is one Celery task per batch of `PAGE_BATCH_SIZE` (20) pages, not one task per page, dispatched as a `chord` with an `after_pages` callback | SPEC explicitly warns against a 1,000-member chord on the eventual 1,000-page bundle; batching keeps a 1,000-page document at ~50 chord members | One task per page (rejected: exactly the chord-size problem SPEC calls out) |
+| 2026-12-05 | Celery `broker_transport_options={"visibility_timeout": 360}` set explicitly, below Redis's 3600s default | Verified live (chaos test): a task delivered to a worker killed by SIGKILL sits in Redis's `unacked` hash and is *not* redelivered to a fresh worker until the visibility timeout elapses, even with `acks_late=True` + `task_reject_on_worker_lost=True` set — the 3600s default would have left a killed job stuck for up to an hour | Leave the 3600s default (rejected: proven live to cause a job to sit stuck far longer than acceptable) |
+| 2026-12-05 | `documents.processed_pages`/`failed_pages` are derived from a live `COUNT(*)` against `document_pages` at the end of each batch, not accumulated with `+=` | A killed-and-redelivered batch's second successful run was adding its own count on top of the first (killed) attempt's already-committed partial work, double-counting — caught live via the chaos test showing `20` processed for a document whose 40 real page rows were all actually `DONE` | Accumulate with `+=` per batch attempt (rejected: proven to double-count under retry) |
+| 2026-12-05 | `ocr_confidence`/`deskew_angle` exposed as `float` in the Pydantic response schema, while the ORM model and DB column stay `Decimal`/`NUMERIC` | These are a confidence score and a rotation angle, not currency — CLAUDE.md's Decimal-for-money rule doesn't apply to them, and Pydantic's default string-safe serialization of `Decimal` broke a `> 0.8` numeric comparison in a live test (`TypeError: '>' not supported between instances of 'str' and 'float'`) | Keep `Decimal` in the schema and have every API client parse the string (rejected: pushes an unnecessary parsing burden onto every consumer for a value that was never money) |
+| 2026-12-05 | The SSE endpoint (`GET /api/documents/{id}/stream`) opens its own short-lived `async with AsyncSessionLocal() as session` for the one existence check, instead of using `Depends(get_async_session)` | FastAPI keeps a yield-dependency's session open for the *full response lifetime*; for an SSE response that can stay open for minutes, this held a pooled DB connection "idle in transaction" for the whole stream — found live via `pg_stat_activity` showing a connection idle in transaction for 5+ minutes, which was blocking other queries and looked exactly like a stuck worker | Keep `Depends(get_async_session)` on the SSE route (rejected: proven live to leak a long-held transaction for the stream's entire duration) |
+| 2026-12-05 | `upload_documents` now collects accepted document IDs during the per-file loop and calls `process_document.delay(...)` only *after* `await session.commit()`, instead of `ingest_document()` calling an enqueue callback immediately after `session.flush()` | Root cause of nearly every "stuck in QUEUED, zero worker logs" symptom chased during M4: the Celery worker reads `documents` via a *separate* sync DB connection, which could see the row before the API request's own transaction had committed — `session.get(Document, ...)` returned `None` and `process_document` returned silently in ~3ms, with no chord ever dispatched, no exception, and no log line. Reproduced live by watching `process_document[...] succeeded in 0.003s` fire for a 100-page document and confirming the Redis broker queues, unacked hash, and active-task lists were all completely empty afterward | Add a retry/backoff inside `process_document` for a `None` document (rejected: treats a correctness bug — dispatching before commit — as a timing issue to paper over, instead of fixing the actual ordering) |
 
 ## Known limitations
-- No real pipeline logic yet (page extraction, OCR, segmentation, field extraction,
-  validation, search) — `process_document` honestly marks a document `PROCESSING` and
-  stops; the actual work lands in M4 onward.
+- Segmentation, field extraction, validation, and search are not built yet —
+  `after_pages` (M4's chord callback) picks a final document `status` using only
+  page success/failure (`FAILED` if >50% of pages failed, `NEEDS_REVIEW` if any page
+  failed, else `COMPLETED`). This is a deliberate interim rule: M5+ will replace it
+  with real validation-based status logic once there's something to validate.
+- Spreadsheets (XLSX/XLS/CSV) still get the same honestly-scoped
+  `SPREADSHEET_PIPELINE_NOT_YET_IMPLEMENTED` audit-log stub from M3 — `process_document`
+  explicitly does not force them through the page-batch path, since there's no "page"
+  concept for a spreadsheet. Real parsing lands in M7.
 - Frontend is a placeholder page; real dashboard/inspector/search UI land in M11-M13.
-- M3's API covers only upload/list/get/delete (SPEC §11 subset). Stream/pages/reprocess
-  endpoints need the real pipeline from M4 and aren't built yet.
+- M4's API adds page detail/image/stream endpoints but no reprocess endpoint yet —
+  that needs the validation/correction model from M8.
 - The gatekeeper's scanned-document TIFF/PNG/JPG checks are tested against M2's eval
   fixtures but not yet against truly pathological real-world scans (e.g. genuinely
   massive multi-gigapixel images) beyond the `Image.MAX_IMAGE_PIXELS` guard.
@@ -241,3 +253,105 @@ a corrupt file accepted as valid, or a real diagnosis replaced with a confusing 
 exactly the failure mode that's hardest to notice without actually running the code
 against real adversarial input and reading the real output, not just trusting that
 correct-looking code behaves correctly.
+
+### M4 — Pipeline fan-out, page extraction, tier routing, SSE progress
+This milestone replaces M3's honest stub (`process_document` just marked `PROCESSING`
+and stopped) with the real page-extraction pipeline from SPEC §2 and §4. Every PDF or
+image page now gets routed to one of two tiers independently: Tier 1 ("digital") reads
+the embedded text layer directly when a page has one (`page.get_text("words")`, PyMuPDF)
+and is near-instant; Tier 2 ("OCR") renders the page to an image, runs it through a
+preprocessing pipeline (grayscale, deskew, CLAHE contrast, light denoise), then RapidOCR
+— with a pytesseract fallback tried only when RapidOCR's confidence is low, keeping
+whichever result scores higher. Images and TIFFs always go straight to Tier 2 (there's
+no text layer to even attempt Tier 1 against).
+
+Pages are processed in batches of 20 (not one task per page) so a 1,000-page document
+fans out to ~50 Celery tasks, not 1,000 — SPEC explicitly warns against a chord that
+large. All batches for one document run as a `chord`, and a callback (`after_pages`)
+computes the document's final status once every batch finishes. Live progress is
+published to a Redis hash per document (cheap polling) and pushed over Server-Sent
+Events for anyone watching live — a late-connecting viewer gets the current snapshot
+first, then live updates, so refreshing the page never loses state.
+
+**The chaos test**: kill `worker-cpu` (`docker compose kill worker-cpu`) in the middle
+of a 100-page OCR job, then restart it. The job must still finish with every page
+`DONE` and zero duplicate rows — proving Celery's retry/redelivery and the page-upsert's
+`ON CONFLICT DO UPDATE` idempotency actually work together under a real failure, not
+just in theory. Verified live: killed at 40/100 pages, restarted, finished at 100/100,
+0 duplicates.
+
+**Bugs found and fixed while building this (the big one took most of the milestone):**
+1. Redis's Celery transport defaults to a 3600-second `visibility_timeout`. A task
+   delivered to a worker that's killed by SIGKILL (not a graceful shutdown) sits in
+   Redis's internal "unacked" hash and is *not* redelivered to a replacement worker
+   until that timeout elapses — even with `acks_late=True` and
+   `task_reject_on_worker_lost=True` both set, which is easy to assume is sufficient
+   and isn't. Found via the chaos test: a killed job stayed stuck at 0 new pages for
+   many minutes after the worker came back. Fixed by setting
+   `broker_transport_options={"visibility_timeout": 360}` — short enough that an
+   abandoned task recovers promptly, long enough not to risk redelivering a task that's
+   still legitimately running.
+2. `documents.processed_pages`/`failed_pages` were accumulated with `+=` once per
+   batch. After the chaos test, a 40-page document that had genuinely finished (all 40
+   real `document_pages` rows were `DONE`) showed `processed_pages = 20` — the retried
+   batch's second, successful run added its own count on top of the killed attempt's
+   already-committed work. Fixed by deriving both counters from a live `COUNT(*)`
+   against `document_pages` instead of accumulating.
+3. RapidOCR's bounding-box quads come back as `numpy.float32`, which isn't JSON
+   serializable — crashed the ORM write of `layout_blocks` (JSONB) with `Object of
+   type float32 is not JSON serializable` the first time a real scanned image was
+   uploaded through the live API. Fixed with explicit `float(...)` casts when
+   collapsing a quad to an axis-aligned bbox.
+4. The Next.js API proxy (`frontend/src/app/api/[...path]/route.ts`) had been 404ing
+   on every real backend call since M1 — `path.join("/")` doesn't include the `/api`
+   segment, because Next.js's catch-all route already consumes it, but the backend's
+   routes are all mounted at `/api/*`. Invisible until now because no prior milestone
+   had tested a real `/api`-prefixed call through the proxy (only `/health`, which
+   lives outside `/api`). Fixed by rebuilding the target URL with the `/api` prefix
+   restored.
+5. **The big one**: several documents were getting stuck in `QUEUED` forever, with
+   *zero* log lines anywhere for their `process_document` task — not even a "received"
+   line. `process_document` itself would log "succeeded" in ~3 milliseconds regardless
+   of document size, which doesn't make sense for a task that's supposed to dispatch a
+   multi-batch chord. Confirmed via `pg_stat_activity` and Redis's broker/unacked/active
+   state that nothing was actually stuck in flight — the task had genuinely run and
+   returned, just without doing anything. Root cause: `ingest_document()` called the
+   enqueue callback (`process_document.delay(...)`) right after `session.flush()`, but
+   the real `session.commit()` only happened afterward, once per request, back in
+   `upload_documents`. The Celery worker reads `documents` via a completely separate
+   sync DB connection — it could receive and run the task before Postgres's commit was
+   visible to that connection, so `session.get(Document, uuid.UUID(document_id))`
+   returned `None` and the task hit its `if document is None: return` on line one.
+   Fixed by collecting accepted document IDs during the upload loop and calling
+   `.delay()` on each only after `await session.commit()` succeeds. This single fix
+   took the integration suite from "2 of 6 tests passing, several hanging for minutes"
+   to all 6 passing in under 10 seconds.
+6. Along the way, a separate real bug was found and fixed first: the SSE endpoint
+   (`GET /api/documents/{id}/stream`) used `Depends(get_async_session)`, but FastAPI
+   keeps a yield-dependency's session open for the *entire response lifetime* — for a
+   streaming SSE response that can stay open for minutes, this held a pooled database
+   connection "idle in transaction" the whole time. Found via `pg_stat_activity`
+   showing a connection idle in transaction for over 5 minutes, blocking other queries.
+   Fixed by using a short-lived explicit session just for the one existence check,
+   before the long-lived streaming phase begins. (This was real and worth fixing, but
+   turned out not to be the cause of the stuck-`QUEUED` symptom above — both bugs were
+   present at once, which is part of why the investigation took as long as it did.)
+7. `ocr_confidence` and `deskew_angle` are modeled as `Decimal`/`NUMERIC` (correct —
+   they're measurements, and the ORM/DB layer shouldn't change), but Pydantic's default
+   JSON serialization of `Decimal` produces a *string*, not a number, to avoid silent
+   float precision loss. A test's `ocr_confidence > 0.8` comparison crashed with
+   `TypeError: '>' not supported between instances of 'str' and 'float'`. Fixed by
+   exposing both fields as `float` specifically in the API response schema — an
+   API-boundary cast, not a DB or ORM change, since neither field is currency and
+   losing a little float precision in a confidence score or rotation angle is fine.
+
+**Why this matters**: bug #5 is the kind of failure that looks like infrastructure
+flakiness — intermittent, no stack trace, no error log, different documents affected
+on different runs — and it would have been very easy to misdiagnose as "Celery is
+unreliable" or "just add more retries" without ever finding the actual one-line
+ordering mistake. The fix was found by refusing to trust the first plausible-looking
+theory (a `threading`/`asyncio` concurrency race was chased for a long time and
+ultimately debunked by reproducing the same symptom with a *plain sequential loop*,
+which can't race) and instead directly inspecting the broker's real state — queue
+lengths, the unacked hash, active-task lists — which showed definitively that the
+tasks were never dispatched at all, not lost in transit.
