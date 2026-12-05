@@ -76,3 +76,20 @@ class ApiError(BaseModel):
     code: str
     message: str
     details: dict = {}
+
+
+class DocumentPageDetail(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    page_number: int
+    extraction_tier: str | None
+    raw_text: str | None
+    layout_blocks: list[dict]
+    # Confidence score and rotation angle, not currency -- expose as float so
+    # API clients get a JSON number, not Pydantic's default string-safe
+    # Decimal serialization (verified live: broke a `> 0.8` comparison in a
+    # test). The DB column stays NUMERIC/Decimal; this is an API-boundary cast.
+    ocr_confidence: float | None
+    deskew_angle: float | None
+    status: str
+    error_reason: str | None
