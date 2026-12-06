@@ -3,14 +3,14 @@
 Claude Code updates this file at the end of every milestone. The owner reads it before each session.
 
 ## Current milestone
-M5 (M1-M4 complete)
+M6 (M1-M5 complete)
 
 ## Milestones
 - [x] M1 Skeleton: compose, config, models, Alembic 0001, health/ready, Celery queues, Next.js shell + proxy, Makefile
 - [x] M2 Eval dataset generator v1 (§17), small mode for tests
 - [x] M3 Ingestion gatekeeper + upload/list/get/delete API (§3, §11)
 - [x] M4 Pipeline fan-out + page extraction Tier 1/2 + SSE progress + page image endpoint (§2, §4, §12)
-- [ ] M5 Segmentation + heuristic extraction + grounding + bbox + confidence (§5, §6.2, §6.4, §6.5)
+- [x] M5 Segmentation + heuristic extraction + grounding + bbox + confidence (§5, §6.2, §6.4, §6.5)
 - [ ] M6 LLM extractor + cascade gate + cost tracking (§6.1, §6.3)
 - [ ] M7 Spreadsheet pipeline (§7)
 - [ ] M8 Validation + corrections/audit + reprocess + watchdog (§8, §13)
@@ -44,20 +44,47 @@ M5 (M1-M4 complete)
 | 2026-12-05 | `ocr_confidence`/`deskew_angle` exposed as `float` in the Pydantic response schema, while the ORM model and DB column stay `Decimal`/`NUMERIC` | These are a confidence score and a rotation angle, not currency — CLAUDE.md's Decimal-for-money rule doesn't apply to them, and Pydantic's default string-safe serialization of `Decimal` broke a `> 0.8` numeric comparison in a live test (`TypeError: '>' not supported between instances of 'str' and 'float'`) | Keep `Decimal` in the schema and have every API client parse the string (rejected: pushes an unnecessary parsing burden onto every consumer for a value that was never money) |
 | 2026-12-05 | The SSE endpoint (`GET /api/documents/{id}/stream`) opens its own short-lived `async with AsyncSessionLocal() as session` for the one existence check, instead of using `Depends(get_async_session)` | FastAPI keeps a yield-dependency's session open for the *full response lifetime*; for an SSE response that can stay open for minutes, this held a pooled DB connection "idle in transaction" for the whole stream — found live via `pg_stat_activity` showing a connection idle in transaction for 5+ minutes, which was blocking other queries and looked exactly like a stuck worker | Keep `Depends(get_async_session)` on the SSE route (rejected: proven live to leak a long-held transaction for the stream's entire duration) |
 | 2026-12-05 | `upload_documents` now collects accepted document IDs during the per-file loop and calls `process_document.delay(...)` only *after* `await session.commit()`, instead of `ingest_document()` calling an enqueue callback immediately after `session.flush()` | Root cause of nearly every "stuck in QUEUED, zero worker logs" symptom chased during M4: the Celery worker reads `documents` via a *separate* sync DB connection, which could see the row before the API request's own transaction had committed — `session.get(Document, ...)` returned `None` and `process_document` returned silently in ~3ms, with no chord ever dispatched, no exception, and no log line. Reproduced live by watching `process_document[...] succeeded in 0.003s` fire for a 100-page document and confirming the Redis broker queues, unacked hash, and active-task lists were all completely empty afterward | Add a retry/backoff inside `process_document` for a `None` document (rejected: treats a correctness bug — dispatching before commit — as a timing issue to paper over, instead of fixing the actual ordering) |
+| 2026-12-06 | `extract_invoice` and `after_fields` routed to the `cpu` queue, not `io`, despite SPEC §2's pipeline diagram literally showing `extract_invoice [io]` | SPEC's own queue table (§1) defines `io` as "LLM calls" specifically; M5's `extract_invoice` is pure CPU-bound work (regex, layout proximity, pdfplumber/y-clustering, rapidfuzz) with zero network calls — routing it to `io` now would starve the thread pool `io` reserves for actual LLM latency, which is exactly the isolation SPEC's own two-queue rationale depends on | Follow the diagram literally (rejected: contradicts SPEC's own stated reasoning for why the two queues exist) |
+| 2026-12-06 | M5's `requires_manual_review` is set from a documented strict subset of §8's eventual rule: `overall_confidence < REVIEW_CONFIDENCE_THRESHOLD`, OR any of the four required fields is null after grounding, OR any field was rejected as ungrounded | §8's full validator (open ERROR/CRITICAL issue, or `LOW_CONFIDENCE` on a required field) isn't built yet (M8) — a hardcoded `False` would violate CLAUDE.md's no-fake-results rule, but this subset is provably safe: every M5-set `true` stays `true` once M8 adds its fuller rule, since M8 only adds more reasons to flip it, never removes these | Hardcode `requires_manual_review = False` until M8 (rejected: exactly the kind of fake result CLAUDE.md forbids) |
+| 2026-12-06 | `extraction/labels.py`'s `find_label_match`/`_matches_any` require a word-boundary match, not a raw substring match | Verified live: plain substring search let `TOTAL_LABELS`'s `"Total"` match inside the token `"Subtotal"` (since `"total"` is literally a substring of `"subtotal"`), which anchored the invoice's `total` field onto the `subtotal` value in a real end-to-end test. Word-boundary regex (`(?<![a-z0-9])total(?![a-z0-9])`) fixes this without needing per-field exclusion lists | Maintain a hand-written exclusion list per ambiguous label pair (rejected: doesn't scale and misses cases nobody thought to list) |
+| 2026-12-06 | `heuristic.py`'s label-token search excludes tokens that are part of a line-item table's column header (e.g. "Line Total", "Unit Price") | Verified live: `layout_blocks` tokens are not guaranteed to be in reading order, so a table header's "Total" token (from "Line Total") could be found before the real "Total Due:" footer line, anchoring the invoice total onto a line-item's `line_total` instead. Fixed by checking whether a label-matching token's left neighbor on the same line forms a known line-item column phrase, and skipping it if so | Sort all tokens into reading order first (rejected: a bigger, riskier change touching every caller, when the actual bug only needed excluding known table-header phrases from label search) |
+| 2026-12-06 | `heuristic.py`'s same-line value search also skips tokens that complete a multi-word label (e.g. "Due" after "Total", forming "Total Due") | Verified live: "Total Due: 482.50" tokenized as "Total" / "Due:" / "482.50" returned "Due:" as the extracted total — it's the nearest token to "Total" and isn't pure punctuation, but it's still part of the label. Fixed by checking whether label-token-text + candidate-text, normalized, is a prefix of any label in the same search list | Require every multi-word label to render as a single token (rejected: not under this codebase's control — PDF text layers and OCR both commonly split labels across tokens) |
+| 2026-12-06 | `backend/tests/integration/test_extraction.py` does not include a test against the real `data/eval` dataset, despite the approved M5 plan calling for one | Verified live: the backend Docker image has no access to the host's `data/eval` directory at all (`docker-compose.yml` only mounts the shared `appdata` volume at `/data`, which is a different, unrelated path) — a test reading `data/eval/labels.json` from inside the container can structurally never run, which is worse than not having it (permanently-skipped dead code). Covered instead by synthetic in-test PDF fixtures with known embedded values, including a manual curl spot-check against a real eval-dataset-shaped invoice (see M5 owner notes) | Add a `data/eval` bind mount to `docker-compose.yml` to make the planned test possible (deferred, not rejected: out of scope for what the approved plan asked for; worth revisiting in M15 when the real benchmark needs eval-dataset access from inside the stack anyway) |
 
 ## Known limitations
-- Segmentation, field extraction, validation, and search are not built yet —
-  `after_pages` (M4's chord callback) picks a final document `status` using only
-  page success/failure (`FAILED` if >50% of pages failed, `NEEDS_REVIEW` if any page
-  failed, else `COMPLETED`). This is a deliberate interim rule: M5+ will replace it
-  with real validation-based status logic once there's something to validate.
+- No LLM extraction stage yet (§6.3, M6) — every invoice is extracted by the
+  heuristic stage alone. `merge.py`'s two-stage branches (HYBRID, FIELD_CONFLICT)
+  are implemented and unit-tested with constructed fake LLM payloads, but are not
+  yet reachable from the real pipeline.
+- No real validator yet (§8, M8). `after_fields` (M5's chord callback) computes
+  final document status from page-failure ratio plus whether any invoice has
+  `requires_manual_review=true` — not the full §8 rule set. Rule codes not yet
+  evaluated: `INVALID_NUMERIC`, `LINE_ITEM_MATH_MISMATCH`, `SUBTOTAL_MISMATCH`,
+  `TOTAL_MISMATCH`, `TAX_RATE_ANOMALY`, `DUPLICATE_INVOICE`, `POSSIBLE_DUPLICATE`,
+  `CURRENCY_UNKNOWN`, `PAGE_EXTRACTION_FAILED`, `LOW_OCR_QUALITY`. `requires_manual_review`
+  itself is set from a documented strict subset of the eventual rule (see decisions log).
+- Amount parsing's EU-vs-US disambiguation is a documented heuristic, not a
+  guarantee: a bare single-separator integer amount (e.g. "1.234" with no second
+  separator) always parses as US convention (period = decimal). A genuinely
+  EU-formatted integer with no fractional part is indistinguishable from a
+  US-formatted thousands-grouped integer and will be parsed incorrectly.
+- Supplier/customer name extraction is positional (first non-blank line on page 1;
+  text after a "Bill To"/"Customer"/"For"/"Client" anchor), not label-anchored —
+  the eval dataset has no "Supplier Name:" label to search for, so this is the
+  correct approach for this dataset, but it is more fragile than label-anchored
+  extraction on a real-world invoice whose layout differs significantly.
+- `backend/tests/integration/test_extraction.py` does not test against the real
+  `data/eval` dataset end-to-end — the backend container has no filesystem access
+  to `data/eval` at all (see decisions log). Covered instead by synthetic in-test
+  fixtures and a manual curl spot-check (see M5 owner notes below) against a
+  realistic eval-dataset-shaped invoice.
 - Spreadsheets (XLSX/XLS/CSV) still get the same honestly-scoped
   `SPREADSHEET_PIPELINE_NOT_YET_IMPLEMENTED` audit-log stub from M3 — `process_document`
   explicitly does not force them through the page-batch path, since there's no "page"
   concept for a spreadsheet. Real parsing lands in M7.
 - Frontend is a placeholder page; real dashboard/inspector/search UI land in M11-M13.
-- M4's API adds page detail/image/stream endpoints but no reprocess endpoint yet —
-  that needs the validation/correction model from M8.
+- M5's API adds invoice list/detail endpoints but no reprocess or correction
+  endpoint yet — that needs the validation/correction model from M8.
 - The gatekeeper's scanned-document TIFF/PNG/JPG checks are tested against M2's eval
   fixtures but not yet against truly pathological real-world scans (e.g. genuinely
   massive multi-gigapixel images) beyond the `Image.MAX_IMAGE_PIXELS` guard.
@@ -355,3 +382,90 @@ ultimately debunked by reproducing the same symptom with a *plain sequential loo
 which can't race) and instead directly inspecting the broker's real state — queue
 lengths, the unacked hash, active-task lists — which showed definitively that the
 tasks were never dispatched at all, not lost in transit.
+
+### M5 — Segmentation, heuristic extraction, grounding, confidence
+This milestone turns M4's page-level text into real invoices. Every document's
+pages now get grouped into one or more "invoice segments" (SPEC §5) — most
+documents are one segment, but a bundled PDF with several invoices stapled
+together becomes several `extracted_invoices` rows, each with its own page range.
+For each segment, a heuristic extractor (SPEC §6.2) reads header fields
+(invoice number, date, supplier, customer, amounts) by looking for a known label
+("Invoice #", "Total Due", "Subtotal", ...) and taking the nearest token to its
+right or directly below it, plus line items from a real table (digital pages,
+via pdfplumber) or from y-clustered OCR tokens (scanned pages).
+
+The important part isn't the extraction — it's what happens next. Every proposed
+value goes through a grounding check (SPEC §6.4, the anti-hallucination gate,
+CLAUDE.md priority #2) before it's trusted: does the evidence actually appear in
+the source text, and does the value actually follow from that evidence? If either
+check fails, the value becomes `null` with a `rejected_ungrounded` status and the
+original guess preserved only as a `proposed` field for a human reviewer to see —
+never as data. A confidence score (`method_prior x match_score x source_quality`)
+is computed per field, and the invoice's `overall_confidence` is the minimum over
+the four fields SPEC treats as required (invoice number, date, supplier, total).
+No LLM stage exists yet (that's M6), so the merge logic that will eventually
+reconcile a heuristic result against an LLM result already exists and is
+unit-tested, but for now always runs with the LLM side set to "nothing to merge
+against" — a real code path, not a stub, just one half of a cascade M6 completes.
+
+A new read-only API (`GET /api/documents/{id}/invoices`, `GET /api/invoices/{id}`)
+lets you see the result: every field with its confidence, which page and bbox it
+came from, and the literal source text that justifies it.
+
+**Bugs found and fixed while building this (all four were in the label-matching
+logic, and all four were caught only by running real documents through the real
+pipeline, not by reasoning about the code):**
+1. `extraction/labels.py`'s label matching used plain substring search. Since the
+   literal string `"total"` is a substring of `"subtotal"`, searching for
+   `TOTAL_LABELS` matched the token `"Subtotal"` — and in a real test, this
+   anchored the invoice's `total` field onto the `subtotal` value. Fixed with a
+   word-boundary regex (`(?<![a-z0-9])total(?![a-z0-9])`) so "total" only matches
+   "total" as its own word, not inside a longer word.
+2. A line-item table's own column header ("Line Total", "Unit Price") could be
+   found by the header-field label search *before* the real "Total Due:" line
+   later on the page, because `layout_blocks` tokens aren't stored in reading
+   order. This anchored the invoice's `total` onto a line item's `line_total`
+   instead. Fixed by checking whether a label-matching token's left neighbor on
+   the same line forms a known table-column phrase, and skipping it if so.
+3. A label split across multiple tokens ("Invoice" + "#:" + "INV-1001", or
+   "Total" + "Due:" + "482.50") could return the label's own trailing fragment
+   ("#:" or "Due:") as the "value," since it's the nearest token to the first
+   word and isn't pure punctuation. Fixed by also recognizing when a candidate
+   token, appended to the label token, still forms a prefix of the full label
+   text being searched for — not just punctuation.
+4. `find_label_match` also had a smaller version of bug #1: within a single
+   label list, a shorter label ("Tax") could match before a longer, more
+   specific one that also matches the same text ("Sales Tax"). Fixed by
+   preferring the longest matching label, not the first one checked.
+
+Also found: the backend Docker image has no filesystem access to `data/eval` at
+all (only the shared `/data` application volume is mounted) — a planned
+integration test reading the real eval dataset from inside the container could
+never actually run. Rather than ship a permanently-skipped test, that test was
+dropped in favor of synthetic in-test fixtures and a manual curl spot-check
+against a realistic, eval-dataset-shaped invoice (pasted below).
+
+**Manual verification (per CLAUDE.md's "never claim done without evidence"):**
+Uploaded a synthetic invoice shaped like a real `data/eval` record
+(`INV-77213`, Lakeside Home Care Supplies, one line item, subtotal/tax/total)
+through the live API and fetched `GET /api/documents/{id}/invoices`. Every field
+came back correct, with a real bbox and the literal evidence text:
+```json
+{
+  "invoice_number": "INV-77213", "supplier_name": "Lakeside Home Care Supplies",
+  "customer_name": "Sunrise Home Care Agency", "invoice_date": "2026-08-28",
+  "subtotal": "473.40", "tax": "30.77", "total": "504.17",
+  "overall_confidence": 0.8, "requires_manual_review": false,
+  "line_items": [{"description": "Incontinence briefs, medium", "quantity": "18.0000", ...}]
+}
+```
+Then uploaded a deliberately broken fixture (`Total Due: not-a-real-amount`) and
+confirmed the API shows exactly SPEC §6.4's own example shape — `total: null`,
+`field_metadata.total.status: "rejected_ungrounded"`,
+`field_metadata.total.proposed: "not-a-real-amount"` — not a silently wrong number.
+
+**Why this matters**: all four bugs above would have produced a *plausible-looking
+but wrong* extracted value if shipped — exactly the failure mode CLAUDE.md's
+priority #2 exists to prevent. None of them were visible from reading the code;
+all four were only caught by uploading a real document through the real pipeline
+and checking the actual extracted field against what the document actually says.

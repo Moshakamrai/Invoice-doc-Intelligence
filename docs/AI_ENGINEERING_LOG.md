@@ -350,3 +350,111 @@ success/failure alone) is an explicit interim placeholder — there's no segment
 field extraction, or validation yet to base a real status on. Spreadsheets still get
 M3's honest `SPREADSHEET_PIPELINE_NOT_YET_IMPLEMENTED` stub; a "page" concept doesn't
 apply to them, and real parsing is M7's job.
+
+## M5 — Segmentation, heuristic extraction, grounding, confidence
+
+### Tools used
+Claude Code (Sonnet 5), same setup. Docker Desktop needed a manual restart once
+at the start of this milestone (same recurring issue as prior sessions on this
+Windows host).
+
+### Prompts used (paraphrased, in order)
+1. "yes go ahead" / "go ahead" — authorized continuing to M5. Per the established
+   workflow, this triggered plan mode first: direct exploration of SPEC §5/§6,
+   `db/schema.sql`, `models.py`, the eval dataset's real label vocabulary
+   (`eval/invoice_data.py`, `eval/templates/template_[a-e].html`), and the current
+   `after_pages` chord-callback integration point, followed by a dedicated Plan
+   agent run to pressure-test the design. The agent's plan was reviewed against the
+   direct exploration already done, corrected on two points (the agent's worktree
+   didn't have `data/eval` generated and concluded it needed `make dataset` first;
+   the real repo already has it generated), and written to the final plan file
+   before presenting for approval.
+2. Mid-session: "its been a while, can you tell me whats the hold up and whats the
+   percentage of work done till we are ready?" — a status check during a long
+   implementation run (every code change needs a Docker rebuild in this project's
+   no-bind-mount setup, so each bug-fix cycle costs roughly a minute); answered with
+   a concrete progress summary and continued without any change in approach.
+
+### What the AI produced
+- `backend/app/services/segmenter.py`: SPEC §5's ordered segmentation rules
+  (Page-X-of-N grouping, invoice-number-change splitting, header-after-footer
+  splitting, blank-page skipping) over page-feature signals (loose invoice-number
+  candidate regex, header/footer label detection reusing `extraction/labels.py`).
+- `backend/app/services/extraction/` package: `labels.py` (synonym dictionaries
+  mirroring `eval/invoice_data.py`'s own label lists plus every label variant
+  found by reading the real templates), `parsing.py` (amount/date/currency parsing,
+  Decimal-only, EU/US format disambiguation), `schemas.py` (SPEC §6.1's
+  Field/LineItemOut/InvoiceExtraction exactly), `heuristic.py` (label-anchored
+  field search with same-line/directly-below bbox proximity, pdfplumber table
+  extraction for digital pages, y-clustered OCR line-item extraction),
+  `grounding.py` (SPEC §6.4's anti-hallucination gate: evidence-exists check,
+  value-follows-from-evidence check, bbox location via sliding window, null +
+  rejection metadata on any failure), `merge.py` (SPEC §6.5's confidence formula
+  and single/two-stage merge branches, with the LLM side as a real `None` path
+  M6 will complete rather than replace).
+- `backend/app/services/layout.py`: the line-grouping-by-vertical-overlap
+  algorithm factored out of M4's `router_ocr.py` so M5's line-item table logic
+  could reuse it instead of reimplementing it.
+- `backend/app/workers/tasks.py`: `extract_invoice` (one Celery task per segment,
+  idempotent upsert on `document_id`+`segment_index`) and `after_fields` (the real
+  chord callback SPEC §2 describes after field extraction, combining page-failure
+  ratio with whether any invoice needs manual review); `after_pages` rewritten to
+  dispatch segmentation and the new chord instead of finalizing the document
+  directly.
+- `backend/app/api/invoices.py` + new response schemas: read-only
+  `GET /api/documents/{id}/invoices` and `GET /api/invoices/{id}`.
+- `rapidfuzz==3.14.7` and `pdfplumber==0.11.11` added to `requirements.txt`,
+  versions re-verified live against PyPI at implementation time (both were
+  already declared in CLAUDE.md's stack but not yet installed).
+- 103 new unit tests and 5 new integration tests (synthetic invoice end-to-end,
+  multi-invoice segmentation, ungrounded-value rejection, idempotent reprocessing).
+
+### What the human (owner) should verify independently
+- Read `extraction/heuristic.py`'s `_find_label_token` /
+  `_is_line_item_header_word` / `_is_label_continuation` together with
+  `extraction/labels.py`'s `find_label_match` — these four bugs (see below) are
+  exactly the kind of "the code looks right but isn't" case an interviewer could
+  probe, and the fixes are each only a few lines once you see the failure mode.
+- Re-run the two manual curl spot-checks in PROGRESS.md's M5 owner notes yourself:
+  one realistic invoice (confirm every field matches), one deliberately-broken
+  one (confirm `rejected_ungrounded` with the value null, not a wrong number).
+- Decide whether the EU/US amount-format default (documented in PROGRESS.md's
+  Known limitations) is acceptable for the kinds of documents this system will
+  actually see, or whether it needs a per-deployment config flag later.
+
+### Bugs found during this milestone (see PROGRESS.md "Owner notes" for full detail)
+All four were in the label-matching logic, and all four were only caught by
+running real documents through the real pipeline — none were visible from
+reading the code in isolation.
+1. Plain substring search let `TOTAL_LABELS`'s `"Total"` match inside the token
+   `"Subtotal"` (`"total"` is literally a substring of `"subtotal"`), anchoring
+   the invoice's `total` field onto the `subtotal` value in a live test. Fixed
+   with a word-boundary regex.
+2. A line-item table's own column header ("Line Total") could be found before
+   the real "Total Due:" line, since `layout_blocks` tokens aren't stored in
+   reading order — anchored `total` onto a line item's amount instead. Fixed by
+   excluding tokens that are part of a recognized table-column header phrase.
+3. A label split across tokens ("Total" + "Due:" + "482.50") returned the
+   label's own trailing fragment ("Due:") as the "value," since it's the
+   nearest token and isn't pure punctuation. Fixed by also recognizing when a
+   candidate token completes a multi-word label from the same search list.
+4. Within one label list, a shorter label ("Tax") could match before a longer,
+   more specific one present in the same text ("Sales Tax"). Fixed by
+   preferring the longest matching label.
+
+All four would have produced a plausible-looking but wrong extracted value if
+shipped — exactly the failure mode CLAUDE.md's priority #2 ("it never invents
+values") exists to prevent, even though in these cases the *wrong* value was
+still grounded in real text (just the wrong field's text), not fabricated from
+nothing. The grounding gate itself (verified via the two manual spot-checks)
+correctly nulls a value with no real support at all.
+
+### Not done in this milestone (by design)
+No LLM extraction stage (§6.3) — that's M6; `merge.py`'s two-stage branches are
+unit-tested with constructed fake LLM payloads but not yet reachable from the
+real pipeline. No real validator (§8) — that's M8; `after_fields` uses a
+documented strict subset of the eventual `requires_manual_review` rule. No
+correction/reprocess endpoint — needs M8's audit model. A planned integration
+test against the real `data/eval` dataset was dropped after finding the backend
+container has no filesystem access to it at all; covered instead by synthetic
+fixtures and manual spot-checks.
