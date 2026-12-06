@@ -34,14 +34,16 @@ celery_app.conf.update(
         "after_pages": {"queue": QUEUE_CPU},
         # SPEC §2's pipeline diagram shows extract_invoice on the io queue,
         # but SPEC's own queue table (§1) defines io as "LLM calls"
-        # specifically. M5's extract_invoice is pure CPU-bound work (regex,
-        # layout proximity, pdfplumber/y-clustering, rapidfuzz) with zero
-        # network calls -- routing it to io now would starve the thread
-        # pool io reserves for actual LLM latency. Deliberate deviation
-        # from the literal diagram, documented in PROGRESS.md's M5
-        # decisions log. M6: extract_invoice itself stays on cpu; it will
-        # dispatch a separate run_llm_extraction subtask onto io only when
-        # SPEC §6.3's gate conditions are met.
+        # specifically. extract_invoice now makes a real LLM call (M6,
+        # when SPEC §6.3's gate fires) but stays on cpu anyway: the task
+        # can't proceed to merge until that call returns either way, so a
+        # separate dispatched Celery task on io would add a second
+        # result-backend round trip and idempotency key for zero
+        # concurrency gain over a plain synchronous call. The io queue
+        # remains unused for now -- a deliberate decision, not an
+        # oversight, documented in PROGRESS.md's M6 decisions log. If
+        # real load ever shows cpu-queue starvation from LLM wait time,
+        # this is a one-line queue reassignment, not an architecture change.
         "extract_invoice": {"queue": QUEUE_CPU},
         "after_fields": {"queue": QUEUE_CPU},
     },

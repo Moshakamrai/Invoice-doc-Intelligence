@@ -2,14 +2,15 @@
 
 `ping_cpu` / `ping_io` prove the queue round-trip works (M1). SPEC §2's
 page-extraction stage lands in M4; segmentation + heuristic field
-extraction land here in M5. Validation and indexing land in M8-M9.
+extraction land in M5; the LLM cascade (Stage B) lands here in M6.
+Validation and indexing land in M8-M9.
 """
 
 import math
 import os
 import uuid
 from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 import numpy as np
 import pymupdf
@@ -22,9 +23,16 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from app.config import get_settings
 from app.constants import REQUIRED_INVOICE_FIELDS
 from app.database import SyncSessionLocal
-from app.models import Document, DocumentPage, ExtractedInvoice, InvoiceLineItem, ProcessingAuditLog
+from app.models import (
+    Document,
+    DocumentPage,
+    ExtractedInvoice,
+    InvoiceLineItem,
+    LlmCall,
+    ProcessingAuditLog,
+)
 from app.services import progress, segmenter
-from app.services.extraction import grounding, heuristic, merge
+from app.services.extraction import grounding, heuristic, llm, merge
 from app.services.router_ocr import route_page
 from app.workers.celery_app import celery_app
 
@@ -327,11 +335,18 @@ def _date_or_none(value: str | None) -> date | None:
 
 @celery_app.task(name="extract_invoice")
 def extract_invoice(document_id: str, start_page: int, end_page: int) -> dict:
-    """Runs the heuristic extractor + grounding + merge for one invoice
-    segment and upserts the resulting extracted_invoices row (idempotent
-    on document_id+segment_index, matching the page-upsert pattern from
+    """Runs the heuristic extractor + grounding for one invoice segment,
+    calls the LLM stage only if SPEC §6.3's gate fires, merges, and
+    upserts the resulting extracted_invoices row (idempotent on
+    document_id+segment_index, matching the page-upsert pattern from
     M4). segment_index is derived from start_page so re-running the same
     segment bounds always targets the same row.
+
+    The LLM call runs synchronously, in-process, still on the cpu queue
+    -- extract_invoice can't proceed to merge until it returns either
+    way, so a separate dispatched Celery task on io would add a second
+    result-backend round trip and idempotency key for no concurrency
+    gain. See PROGRESS.md's M6 decisions log.
     """
     settings = get_settings()
     with SyncSessionLocal() as session:
@@ -353,12 +368,24 @@ def extract_invoice(document_id: str, start_page: int, end_page: int) -> dict:
 
         heuristic_result = heuristic.extract(pages, document.storage_path)
 
-        verified: dict[str, grounding.VerifiedField] = {}
+        heuristic_verified: dict[str, grounding.VerifiedField] = {}
         for field_name in HEADER_FIELD_NAMES:
             field = getattr(heuristic_result.extraction, field_name)
-            verified[field_name] = grounding.verify_field(field_name, field, pages, settings)
+            heuristic_verified[field_name] = grounding.verify_field(field_name, field, pages, settings)
 
-        merge_result = merge.merge_fields(verified, heuristic_result.field_methods, None)
+        llm_verified: dict[str, grounding.VerifiedField] | None = None
+        llm_outcome: llm.LlmExtractionOutcome | None = None
+        if llm.should_call_llm(settings, heuristic_result, heuristic_verified):
+            llm_outcome = llm.extract_with_llm(pages, heuristic_result, settings)
+            if llm_outcome.extraction is not None:
+                llm_verified = {
+                    field_name: grounding.verify_field(
+                        field_name, getattr(llm_outcome.extraction, field_name), pages, settings
+                    )
+                    for field_name in HEADER_FIELD_NAMES
+                }
+
+        merge_result = merge.merge_fields(heuristic_verified, heuristic_result.field_methods, llm_verified)
 
         required_present = all(
             merge_result.fields[name].value is not None for name in REQUIRED_INVOICE_FIELDS
@@ -367,7 +394,9 @@ def extract_invoice(document_id: str, start_page: int, end_page: int) -> dict:
             merge_result.overall_confidence < settings.review_confidence_threshold
             or not required_present
             or "UNGROUNDED_VALUE" in merge_result.warnings
+            or "FIELD_CONFLICT" in merge_result.warnings
         )
+        extraction_method = _derive_extraction_method(merge_result)
 
         segment_index = start_page - 1
         invoice_id = _upsert_invoice(
@@ -377,13 +406,69 @@ def extract_invoice(document_id: str, start_page: int, end_page: int) -> dict:
             source_page_start=start_page,
             source_page_end=end_page,
             merge_result=merge_result,
+            extraction_method=extraction_method,
             requires_manual_review=requires_manual_review,
         )
-        _replace_line_items(session, invoice_id=invoice_id, line_items=heuristic_result.extraction.line_items)
+        llm_extraction = llm_outcome.extraction if llm_outcome is not None else None
+        line_items = (
+            llm_extraction.line_items
+            if llm_extraction is not None and llm_extraction.line_items
+            else heuristic_result.extraction.line_items
+        )
+        _replace_line_items(session, invoice_id=invoice_id, line_items=line_items)
+
+        if llm_outcome is not None:
+            _record_llm_call(
+                session, document=document, invoice_id=invoice_id, outcome=llm_outcome, settings=settings
+            )
 
         session.commit()
 
     return {"status": "ok", "segment_index": segment_index, "requires_manual_review": requires_manual_review}
+
+
+def _derive_extraction_method(merge_result: merge.MergeResult) -> str:
+    methods = {f.method for f in merge_result.fields.values() if f.method is not None}
+    if "HYBRID" in methods:
+        return "HYBRID"
+    if "LLM" in methods:
+        return "LLM"
+    return "HEURISTIC"
+
+
+def _record_llm_call(
+    session, *, document: Document, invoice_id: uuid.UUID, outcome: "llm.LlmExtractionOutcome", settings
+) -> None:
+    """Writes one llm_calls row and accumulates the document's running
+    token/cost totals. += accumulation is safe here (unlike M4's page
+    counter bug) since extract_invoice makes at most one LLM call per
+    segment per run -- re-examine once M8 builds reprocess semantics, so
+    a future reprocess doesn't silently double-count prior attempts.
+    """
+    cost_usd = (
+        (Decimal(outcome.input_tokens) / Decimal(1_000_000)) * settings.llm_price_input_per_m
+        + (Decimal(outcome.output_tokens) / Decimal(1_000_000)) * settings.llm_price_output_per_m
+    ).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
+
+    session.add(
+        LlmCall(
+            document_id=document.id,
+            invoice_id=invoice_id,
+            purpose="INVOICE_EXTRACTION",
+            provider=settings.llm_provider,
+            model=settings.llm_model,
+            prompt_version=llm.PROMPT_VERSION,
+            input_tokens=outcome.input_tokens,
+            output_tokens=outcome.output_tokens,
+            latency_ms=outcome.latency_ms,
+            cost_usd=cost_usd,
+            status=outcome.status,
+            error=outcome.error,
+        )
+    )
+    document.llm_input_tokens = (document.llm_input_tokens or 0) + outcome.input_tokens
+    document.llm_output_tokens = (document.llm_output_tokens or 0) + outcome.output_tokens
+    document.estimated_cost_usd = (document.estimated_cost_usd or Decimal("0")) + cost_usd
 
 
 def _upsert_invoice(
@@ -394,6 +479,7 @@ def _upsert_invoice(
     source_page_start: int,
     source_page_end: int,
     merge_result: merge.MergeResult,
+    extraction_method: str,
     requires_manual_review: bool,
 ) -> uuid.UUID:
     fields = merge_result.fields
@@ -424,7 +510,7 @@ def _upsert_invoice(
         subtotal=_decimal_or_none(fields["subtotal"].value),
         tax=_decimal_or_none(fields["tax"].value),
         total=_decimal_or_none(fields["total"].value),
-        extraction_method="HEURISTIC",
+        extraction_method=extraction_method,
         overall_confidence=Decimal(str(round(merge_result.overall_confidence, 4))),
         field_metadata=field_metadata,
         requires_manual_review=requires_manual_review,
