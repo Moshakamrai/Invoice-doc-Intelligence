@@ -40,6 +40,10 @@ onnxruntime==1.32.0
 opencv-python-headless==5.1.0.95
 pytesseract==0.3.13   # wraps the tesseract-ocr apt package installed in the Dockerfile
 
+# --- Extraction (segmentation + heuristic extraction, M5+) -----------------------
+rapidfuzz==3.14.7      # fuzzy string matching for grounding + cross-verify
+pdfplumber==0.11.11    # line-item table extraction on digital pages, segment-scoped only
+
 # --- Dev / test -------------------------------------------------------------------
 pytest==9.2.0
 pytest-asyncio==1.5.0
