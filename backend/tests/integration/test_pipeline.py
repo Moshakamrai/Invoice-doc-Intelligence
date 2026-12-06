@@ -99,7 +99,13 @@ async def test_100_page_digital_pdf_all_pages_done(client):
 
     detail = await _wait_for_terminal_status(client, document_id)
 
-    assert detail["status"] == "COMPLETED"
+    # M5 added a field-extraction stage after page extraction: this
+    # fixture's minimal, label-sparse text means the heuristic extractor
+    # can't confidently fill every required field, which correctly flags
+    # NEEDS_REVIEW -- this test's own concern (per its docstring) is page
+    # extraction, asserted below regardless of which terminal status the
+    # later field-extraction stage produces.
+    assert detail["status"] in ("COMPLETED", "NEEDS_REVIEW")
     assert detail["total_pages"] == 100
     assert detail["processed_pages"] == 100
     assert detail["failed_pages"] == 0
@@ -121,7 +127,10 @@ async def test_ocr_finds_invoice_number_on_scanned_image(client):
     document_id = await _upload(client, "scan.png", png_bytes, "image/png")
 
     detail = await _wait_for_terminal_status(client, document_id)
-    assert detail["status"] == "COMPLETED"
+    # See test_100_page_digital_pdf_all_pages_done's comment: M5's field
+    # extraction stage can flag NEEDS_REVIEW on this minimal fixture.
+    # This test's own concern is the OCR/page-extraction result below.
+    assert detail["status"] in ("COMPLETED", "NEEDS_REVIEW")
 
     page_response = await client.get(
         f"/api/documents/{document_id}/pages/1", headers={"X-API-Key": API_KEY}
