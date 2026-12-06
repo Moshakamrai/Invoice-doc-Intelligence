@@ -32,6 +32,18 @@ celery_app.conf.update(
         "process_document": {"queue": QUEUE_CPU},
         "extract_page_batch": {"queue": QUEUE_CPU},
         "after_pages": {"queue": QUEUE_CPU},
+        # SPEC §2's pipeline diagram shows extract_invoice on the io queue,
+        # but SPEC's own queue table (§1) defines io as "LLM calls"
+        # specifically. M5's extract_invoice is pure CPU-bound work (regex,
+        # layout proximity, pdfplumber/y-clustering, rapidfuzz) with zero
+        # network calls -- routing it to io now would starve the thread
+        # pool io reserves for actual LLM latency. Deliberate deviation
+        # from the literal diagram, documented in PROGRESS.md's M5
+        # decisions log. M6: extract_invoice itself stays on cpu; it will
+        # dispatch a separate run_llm_extraction subtask onto io only when
+        # SPEC §6.3's gate conditions are met.
+        "extract_invoice": {"queue": QUEUE_CPU},
+        "after_fields": {"queue": QUEUE_CPU},
     },
     task_acks_late=True,
     task_reject_on_worker_lost=True,

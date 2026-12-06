@@ -1,13 +1,15 @@
 """Celery tasks.
 
-`ping_cpu` / `ping_io` prove the queue round-trip works (M1). The pipeline
-tasks below implement SPEC §2's page-extraction stage (M4); segmentation,
-field extraction, validation, and indexing land in M5-M9.
+`ping_cpu` / `ping_io` prove the queue round-trip works (M1). SPEC §2's
+page-extraction stage lands in M4; segmentation + heuristic field
+extraction land here in M5. Validation and indexing land in M8-M9.
 """
 
 import math
 import os
 import uuid
+from datetime import date
+from decimal import Decimal, InvalidOperation
 
 import numpy as np
 import pymupdf
@@ -18,15 +20,27 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.config import get_settings
+from app.constants import REQUIRED_INVOICE_FIELDS
 from app.database import SyncSessionLocal
-from app.models import Document, DocumentPage, ProcessingAuditLog
-from app.services import progress
+from app.models import Document, DocumentPage, ExtractedInvoice, InvoiceLineItem, ProcessingAuditLog
+from app.services import progress, segmenter
+from app.services.extraction import grounding, heuristic, merge
 from app.services.router_ocr import route_page
 from app.workers.celery_app import celery_app
 
 logger = structlog.get_logger()
 
 PAGE_FAILURE_RATIO_FOR_OVERALL_FAILURE = 0.5
+HEADER_FIELD_NAMES = (
+    "invoice_number",
+    "invoice_date",
+    "supplier_name",
+    "customer_name",
+    "currency",
+    "subtotal",
+    "tax",
+    "total",
+)
 
 
 @celery_app.task(name="ping_cpu")
@@ -221,8 +235,11 @@ def _upsert_page(
 @celery_app.task(name="after_pages")
 def after_pages(_batch_results: list[dict], document_id: str) -> None:
     """Chord callback: runs once all page batches for a document finish.
-    Segmentation and field extraction land in M5+; M4 stops here with a
-    final status computed from page success/failure only."""
+    If page extraction failed badly enough that there's nothing usable to
+    segment, stops here with FAILED (matching M4's behavior). Otherwise
+    segments the document and dispatches one extract_invoice task per
+    segment, with after_fields as the real callback SPEC §2 describes.
+    """
     with SyncSessionLocal() as session:
         document = session.get(Document, uuid.UUID(document_id))
         if document is None:
@@ -233,8 +250,256 @@ def after_pages(_batch_results: list[dict], document_id: str) -> None:
         failure_ratio = failed / total
 
         if failure_ratio > PAGE_FAILURE_RATIO_FOR_OVERALL_FAILURE:
+            document.status = "FAILED"
+            document.pipeline_stage = "DONE"
+            session.add(
+                ProcessingAuditLog(
+                    document_id=document.id,
+                    event_type="STAGE_COMPLETED",
+                    notes=f"Page extraction failed: {failed}/{total} pages failed (>50%).",
+                )
+            )
+            session.commit()
+            progress.finalize(document_id, "FAILED", batch_id=str(document.batch_id))
+            return
+
+        document.pipeline_stage = "SEGMENTATION"
+        batch_id = str(document.batch_id) if document.batch_id else None
+        pages = session.scalars(
+            select(DocumentPage)
+            .where(DocumentPage.document_id == document.id, DocumentPage.status == "DONE")
+            .order_by(DocumentPage.page_number)
+        ).all()
+        session.commit()
+
+    if not pages:
+        # Every page failed but not above the 50% threshold (e.g. a
+        # 1-page document whose only page failed) -- nothing to segment.
+        _finalize_no_invoices(document_id, batch_id)
+        return
+
+    segments = segmenter.segment_document(pages)
+    segment_tasks = [
+        extract_invoice.s(document_id, s.start_page, s.end_page) for s in segments
+    ]
+
+    progress.set_stage(
+        document_id, "FIELD_EXTRACTION", message="Extracting invoice fields", batch_id=batch_id
+    )
+    chord(segment_tasks)(after_fields.s(document_id))
+
+
+def _finalize_no_invoices(document_id: str, batch_id: str | None) -> None:
+    with SyncSessionLocal() as session:
+        document = session.get(Document, uuid.UUID(document_id))
+        if document is None:
+            return
+        document.status = "NEEDS_REVIEW"
+        document.pipeline_stage = "DONE"
+        session.add(
+            ProcessingAuditLog(
+                document_id=document.id,
+                event_type="STAGE_COMPLETED",
+                notes="No successfully extracted pages to segment or extract invoices from.",
+            )
+        )
+        session.commit()
+    progress.finalize(document_id, "NEEDS_REVIEW", batch_id=batch_id)
+
+
+def _decimal_or_none(value: str | None) -> Decimal | None:
+    if value is None:
+        return None
+    try:
+        return Decimal(value)
+    except InvalidOperation:
+        return None
+
+
+def _date_or_none(value: str | None) -> date | None:
+    if value is None:
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+@celery_app.task(name="extract_invoice")
+def extract_invoice(document_id: str, start_page: int, end_page: int) -> dict:
+    """Runs the heuristic extractor + grounding + merge for one invoice
+    segment and upserts the resulting extracted_invoices row (idempotent
+    on document_id+segment_index, matching the page-upsert pattern from
+    M4). segment_index is derived from start_page so re-running the same
+    segment bounds always targets the same row.
+    """
+    settings = get_settings()
+    with SyncSessionLocal() as session:
+        document = session.get(Document, uuid.UUID(document_id))
+        if document is None:
+            return {"status": "document_missing"}
+
+        pages = session.scalars(
+            select(DocumentPage)
+            .where(
+                DocumentPage.document_id == document.id,
+                DocumentPage.page_number >= start_page,
+                DocumentPage.page_number <= end_page,
+            )
+            .order_by(DocumentPage.page_number)
+        ).all()
+        if not pages:
+            return {"status": "no_pages"}
+
+        heuristic_result = heuristic.extract(pages, document.storage_path)
+
+        verified: dict[str, grounding.VerifiedField] = {}
+        for field_name in HEADER_FIELD_NAMES:
+            field = getattr(heuristic_result.extraction, field_name)
+            verified[field_name] = grounding.verify_field(field_name, field, pages, settings)
+
+        merge_result = merge.merge_fields(verified, heuristic_result.field_methods, None)
+
+        required_present = all(
+            merge_result.fields[name].value is not None for name in REQUIRED_INVOICE_FIELDS
+        )
+        requires_manual_review = (
+            merge_result.overall_confidence < settings.review_confidence_threshold
+            or not required_present
+            or "UNGROUNDED_VALUE" in merge_result.warnings
+        )
+
+        segment_index = start_page - 1
+        invoice_id = _upsert_invoice(
+            session,
+            document_id=document.id,
+            segment_index=segment_index,
+            source_page_start=start_page,
+            source_page_end=end_page,
+            merge_result=merge_result,
+            requires_manual_review=requires_manual_review,
+        )
+        _replace_line_items(session, invoice_id=invoice_id, line_items=heuristic_result.extraction.line_items)
+
+        session.commit()
+
+    return {"status": "ok", "segment_index": segment_index, "requires_manual_review": requires_manual_review}
+
+
+def _upsert_invoice(
+    session,
+    *,
+    document_id,
+    segment_index: int,
+    source_page_start: int,
+    source_page_end: int,
+    merge_result: merge.MergeResult,
+    requires_manual_review: bool,
+) -> uuid.UUID:
+    fields = merge_result.fields
+    field_metadata = {
+        name: {
+            "confidence": fields[name].confidence,
+            "method": fields[name].method,
+            "page": fields[name].page,
+            "bbox": list(fields[name].bbox) if fields[name].bbox else None,
+            "evidence": fields[name].evidence,
+            "status": fields[name].status,
+            **({"proposed": fields[name].proposed} if fields[name].proposed else {}),
+        }
+        for name in HEADER_FIELD_NAMES
+        if name in fields
+    }
+
+    stmt = pg_insert(ExtractedInvoice).values(
+        document_id=document_id,
+        segment_index=segment_index,
+        source_page_start=source_page_start,
+        source_page_end=source_page_end,
+        invoice_number=fields["invoice_number"].value,
+        invoice_date=_date_or_none(fields["invoice_date"].value),
+        supplier_name=fields["supplier_name"].value,
+        customer_name=fields["customer_name"].value,
+        currency=fields["currency"].value,
+        subtotal=_decimal_or_none(fields["subtotal"].value),
+        tax=_decimal_or_none(fields["tax"].value),
+        total=_decimal_or_none(fields["total"].value),
+        extraction_method="HEURISTIC",
+        overall_confidence=Decimal(str(round(merge_result.overall_confidence, 4))),
+        field_metadata=field_metadata,
+        requires_manual_review=requires_manual_review,
+    )
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["document_id", "segment_index"],
+        set_={
+            "source_page_start": stmt.excluded.source_page_start,
+            "source_page_end": stmt.excluded.source_page_end,
+            "invoice_number": stmt.excluded.invoice_number,
+            "invoice_date": stmt.excluded.invoice_date,
+            "supplier_name": stmt.excluded.supplier_name,
+            "customer_name": stmt.excluded.customer_name,
+            "currency": stmt.excluded.currency,
+            "subtotal": stmt.excluded.subtotal,
+            "tax": stmt.excluded.tax,
+            "total": stmt.excluded.total,
+            "extraction_method": stmt.excluded.extraction_method,
+            "overall_confidence": stmt.excluded.overall_confidence,
+            "field_metadata": stmt.excluded.field_metadata,
+            "requires_manual_review": stmt.excluded.requires_manual_review,
+        },
+    ).returning(ExtractedInvoice.id)
+    return session.execute(stmt).scalar_one()
+
+
+def _replace_line_items(session, *, invoice_id: uuid.UUID, line_items: list) -> None:
+    """Delete-and-reinsert by invoice_id: line items have no independent
+    identity across reprocessing (no natural key of their own beyond
+    their position), so this is simpler and just as safe as a per-row
+    upsert for this table."""
+    session.query(InvoiceLineItem).filter(InvoiceLineItem.invoice_id == invoice_id).delete()
+    for i, item in enumerate(line_items):
+        session.add(
+            InvoiceLineItem(
+                invoice_id=invoice_id,
+                line_order=i,
+                description=item.description,
+                quantity=_decimal_or_none(item.quantity),
+                unit_price=_decimal_or_none(item.unit_price),
+                line_total=_decimal_or_none(item.line_total),
+                source_page=item.page,
+                confidence=None,
+                bbox={"page": item.page} if item.page else None,
+            )
+        )
+
+
+@celery_app.task(name="after_fields")
+def after_fields(_segment_results: list[dict], document_id: str) -> None:
+    """Chord callback after the extract_invoice fan-out. M5 has no
+    validator yet (M8), so the final status combines the existing
+    page-failure-ratio logic with whether any invoice needs review --
+    an honest, documented interim rule (PROGRESS.md "Known limitations")."""
+    with SyncSessionLocal() as session:
+        document = session.get(Document, uuid.UUID(document_id))
+        if document is None:
+            return
+
+        total = document.total_pages or 1
+        failed = document.failed_pages or 0
+        failure_ratio = failed / total
+
+        any_needs_review = (
+            session.scalar(
+                select(func.count())
+                .select_from(ExtractedInvoice)
+                .where(ExtractedInvoice.document_id == document.id, ExtractedInvoice.requires_manual_review)
+            )
+            > 0
+        )
+
+        if failure_ratio > PAGE_FAILURE_RATIO_FOR_OVERALL_FAILURE:
             final_status = "FAILED"
-        elif failed > 0:
+        elif failed > 0 or any_needs_review:
             final_status = "NEEDS_REVIEW"
         else:
             final_status = "COMPLETED"
@@ -246,8 +511,8 @@ def after_pages(_batch_results: list[dict], document_id: str) -> None:
                 document_id=document.id,
                 event_type="STAGE_COMPLETED",
                 notes=(
-                    f"Page extraction finished: {document.processed_pages}/{total} pages, "
-                    f"{failed} failed. Segmentation and field extraction land in M5+."
+                    f"Field extraction finished: {failed} pages failed, "
+                    f"any_needs_review={any_needs_review}. Validation lands in M8."
                 ),
             )
         )
