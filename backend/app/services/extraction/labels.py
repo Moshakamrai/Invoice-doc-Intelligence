@@ -18,6 +18,8 @@ heuristic extractor locates them by position, not via this module.
 
 import re
 
+from rapidfuzz import fuzz
+
 # --- Amount labels (mirrors eval/invoice_data.py's TOTAL_LABELS/SUBTOTAL_LABELS/TAX_LABELS) ---
 TOTAL_LABELS = ("Total Due", "Grand Total", "Total", "Amount Due", "Balance Due")
 SUBTOTAL_LABELS = ("Subtotal", "Sub Total", "Net Amount")
@@ -50,6 +52,29 @@ CURRENCY_SYMBOL_MAP = {
 
 # ISO 4217 codes that may appear as plain text alongside an amount.
 ISO_CURRENCY_CODES = ("USD", "EUR", "GBP", "CAD", "AUD", "JPY", "CHF", "NZD")
+
+# --- Spreadsheet column-header synonyms (SPEC §7's "synonym dictionary" for
+# header detection + column mapping) -- distinct from the label lists above,
+# which are tuned for label-anchored search within free-flowing PDF/OCR
+# text, not for matching a spreadsheet's own header *cell* text. The
+# line-item-shaped half (description/quantity/unit_price/line_total) is the
+# single source of truth also used by heuristic.py's PDF-table column
+# mapper, so the two never drift into two different vocabularies for the
+# same concept.
+COLUMN_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "invoice_number": ("invoice number", "invoice no", "invoice #", "inv #", "reference", "ref"),
+    "invoice_date": ("invoice date", "date", "date of issue", "date issued", "billing date"),
+    "supplier_name": ("supplier", "vendor", "from"),
+    "customer_name": ("customer", "bill to", "client"),
+    "currency": ("currency",),
+    "subtotal": ("subtotal", "sub total", "net amount"),
+    "tax": ("tax", "vat", "sales tax", "gst"),
+    "total": ("total", "total due", "grand total", "amount due", "balance due"),
+    "description": ("description", "item", "service item", "caregiver", "service"),
+    "quantity": ("qty", "quantity", "hours"),
+    "unit_price": ("unit price", "price", "rate"),
+    "line_total": ("line total", "amount", "total billed"),
+}
 
 _PUNCTUATION_RE = re.compile(r"[^A-Za-z0-9 ]")
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -100,3 +125,23 @@ def has_header_signal(text: str) -> bool:
 
 def has_footer_signal(text: str) -> bool:
     return _matches_any(normalize_label(text), FOOTER_SIGNAL_LABELS)
+
+
+# SPEC §7's exact column-mapping threshold: synonym dictionary first
+# (cheap, exact), rapidfuzz only as the fallback for a header cell that
+# didn't match any synonym exactly.
+COLUMN_FUZZY_MATCH_THRESHOLD = 85.0
+
+
+def fuzzy_match_column(header_cell: str, synonyms: tuple[str, ...]) -> bool:
+    """True if `header_cell` scores >= 85 (SPEC's exact threshold) against
+    any synonym via rapidfuzz.fuzz.ratio. Callers should try an exact
+    synonym match first (via find_label_match or direct containment) and
+    only fall back to this for header cells that didn't match exactly --
+    this function alone would happily match unrelated short strings that
+    coincidentally share many characters."""
+    normalized_cell = normalize_label(header_cell)
+    return any(
+        fuzz.ratio(normalized_cell, normalize_label(synonym)) >= COLUMN_FUZZY_MATCH_THRESHOLD
+        for synonym in synonyms
+    )

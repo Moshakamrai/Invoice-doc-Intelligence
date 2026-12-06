@@ -47,3 +47,29 @@ class InvoiceExtraction(BaseModel):
     tax: Field
     total: Field
     line_items: list[LineItemOut]
+
+
+class HeaderMapping(BaseModel):
+    """SPEC §7's LLM column-mapping fallback output: for each fixed target
+    field, which header-row cell text it corresponds to (or null if none
+    of the sample columns represent that field -- the LLM maps names, it
+    never invents a mapping). Explicit named fields (matching
+    InvoiceExtraction's own style) rather than a loose dict, so
+    llm.py's generic `.model_json_schema()` call produces a real strict
+    schema instead of an open-ended `dict` schema that would defeat the
+    point of strict mode."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    invoice_number: str | None
+    invoice_date: str | None
+    supplier_name: str | None
+    customer_name: str | None
+    currency: str | None
+    subtotal: str | None
+    tax: str | None
+    total: str | None
+    description: str | None
+    quantity: str | None
+    unit_price: str | None
+    line_total: str | None

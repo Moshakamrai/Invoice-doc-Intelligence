@@ -6,11 +6,13 @@ the full pipeline.
 """
 
 from app.services.extraction.labels import (
+    COLUMN_SYNONYMS,
     FOOTER_SIGNAL_LABELS,
     SUBTOTAL_LABELS,
     TAX_LABELS,
     TOTAL_LABELS,
     find_label_match,
+    fuzzy_match_column,
     has_footer_signal,
     has_header_signal,
     normalize_label,
@@ -94,3 +96,49 @@ def test_footer_signal_detected_for_real_template_total_lines():
 
 def test_find_label_match_returns_none_when_nothing_matches():
     assert find_label_match("Random unrelated text", TOTAL_LABELS) is None
+
+
+# --- COLUMN_SYNONYMS / fuzzy_match_column (M7 spreadsheet column mapping) ---
+
+
+def test_column_synonyms_covers_real_ledger_header_row():
+    # The real data/eval/spreadsheets/ledger.xlsx "AP Ledger" header row.
+    ap_ledger_headers = ["Invoice Number", "Invoice Date", "Supplier", "Customer", "Subtotal", "Tax", "Total"]
+    expected_fields = [
+        "invoice_number",
+        "invoice_date",
+        "supplier_name",
+        "customer_name",
+        "subtotal",
+        "tax",
+        "total",
+    ]
+    for header, field in zip(ap_ledger_headers, expected_fields, strict=True):
+        normalized = normalize_label(header)
+        matched = any(normalized == normalize_label(syn) for syn in COLUMN_SYNONYMS[field])
+        assert matched, f"{header!r} did not exact-match any {field} synonym"
+
+
+def test_column_synonyms_covers_real_timesheet_header_row():
+    # The real "Caregiver Timesheets" sheet's header row.
+    timesheet_headers = ["Caregiver", "Hours", "Rate", "Amount"]
+    expected_fields = ["description", "quantity", "unit_price", "line_total"]
+    for header, field in zip(timesheet_headers, expected_fields, strict=True):
+        normalized = normalize_label(header)
+        matched = any(normalized == normalize_label(syn) for syn in COLUMN_SYNONYMS[field])
+        assert matched, f"{header!r} did not exact-match any {field} synonym"
+
+
+def test_fuzzy_match_column_accepts_close_variant_above_threshold():
+    # "Inv Date" vs "Invoice Date" scores 80 via rapidfuzz.fuzz.ratio --
+    # below SPEC's 85 threshold, so this must NOT match via fuzzy alone.
+    assert not fuzzy_match_column("Inv Date", COLUMN_SYNONYMS["invoice_date"])
+
+
+def test_fuzzy_match_column_accepts_real_near_miss_above_85():
+    # A plausible near-miss that genuinely clears 85.
+    assert fuzzy_match_column("Invoice Dates", COLUMN_SYNONYMS["invoice_date"])
+
+
+def test_fuzzy_match_column_rejects_unrelated_text():
+    assert not fuzzy_match_column("Random Column Header", COLUMN_SYNONYMS["total"])

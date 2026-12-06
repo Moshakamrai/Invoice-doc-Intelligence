@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 import pdfplumber
 
+from app.services.extraction import labels
 from app.services.extraction.labels import (
     DATE_LABELS,
     INVOICE_NUMBER_LABELS,
@@ -42,11 +43,16 @@ _BELOW_MAX_GAP_IN_LABEL_HEIGHTS = 3.0
 # live: "Total" inside a "Line Total" column header matched TOTAL_LABELS
 # before the real "Total Due:" footer line was ever reached, because
 # layout_blocks tokens aren't stored in reading order).
+#
+# Pulled from labels.COLUMN_SYNONYMS (the single source of truth also used
+# by services/spreadsheet.py's column mapper, M7) rather than a second
+# hand-written copy -- only the four line-item-shaped keys are needed
+# here, since this dict is used to detect "is this token part of a table
+# column header" and including the full header-field vocabulary (e.g.
+# "invoice_number", "total") would wrongly flag genuine invoice-level
+# label tokens as table-header noise.
 _LINE_ITEM_COLUMN_SYNONYMS = {
-    "description": ("description", "item", "service item"),
-    "quantity": ("qty", "quantity"),
-    "unit_price": ("unit price", "price", "rate"),
-    "line_total": ("line total", "amount", "total"),
+    key: labels.COLUMN_SYNONYMS[key] for key in ("description", "quantity", "unit_price", "line_total")
 }
 
 

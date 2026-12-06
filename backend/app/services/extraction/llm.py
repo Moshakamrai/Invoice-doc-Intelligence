@@ -11,22 +11,27 @@ import time
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import TypeVar
 
 import openai
 import structlog
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_random_exponential
 
 from app.config import Settings
 from app.constants import REQUIRED_INVOICE_FIELDS
 from app.services.extraction.grounding import VerifiedField
 from app.services.extraction.heuristic import HeuristicResult
-from app.services.extraction.schemas import InvoiceExtraction
+from app.services.extraction.schemas import HeaderMapping, InvoiceExtraction
 
 logger = structlog.get_logger()
 
+ResponseModelT = TypeVar("ResponseModelT", bound=BaseModel)
+
 PROMPT_VERSION = "v1"
+HEADER_MAPPING_PROMPT_VERSION = "v1"
 _PROMPT_PATH = Path(__file__).parent.parent.parent / "prompts" / "extract_invoice_v1.md"
+_HEADER_MAPPING_PROMPT_PATH = Path(__file__).parent.parent.parent / "prompts" / "map_headers_v1.md"
 
 # SPEC §8's own tolerance for line-item math, reused here since M8's real
 # validator doesn't exist yet -- narrow enough to build correctly now,
@@ -127,12 +132,12 @@ def build_prompt_input(pages: list, max_tokens: int) -> str:
     return "\n\n".join(parts)
 
 
-def _strict_json_schema() -> dict:
-    schema = InvoiceExtraction.model_json_schema()
+def _strict_json_schema(response_model: type[BaseModel], schema_name: str) -> dict:
+    schema = response_model.model_json_schema()
     for definition in schema.get("$defs", {}).values():
         definition["additionalProperties"] = False
     schema["additionalProperties"] = False
-    return schema
+    return {"name": schema_name, "strict": True, "schema": schema}
 
 
 def _is_retryable(exc: BaseException) -> bool:
@@ -143,11 +148,22 @@ def _is_retryable(exc: BaseException) -> bool:
     return isinstance(exc, (openai.APIConnectionError, openai.APITimeoutError))
 
 
+def _read_prompt(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
 def _system_prompt() -> str:
-    return _PROMPT_PATH.read_text(encoding="utf-8")
+    return _read_prompt(_PROMPT_PATH)
 
 
-def _call_llm_strict(client: openai.OpenAI, model: str, system_prompt: str, user_input: str):
+def _call_llm_strict(
+    client: openai.OpenAI,
+    model: str,
+    system_prompt: str,
+    user_input: str,
+    response_model: type[BaseModel],
+    schema_name: str,
+):
     return client.chat.completions.create(
         model=model,
         messages=[
@@ -156,7 +172,7 @@ def _call_llm_strict(client: openai.OpenAI, model: str, system_prompt: str, user
         ],
         response_format={
             "type": "json_schema",
-            "json_schema": {"name": "invoice_extraction", "strict": True, "schema": _strict_json_schema()},
+            "json_schema": _strict_json_schema(response_model, schema_name),
         },
     )
 
@@ -182,13 +198,15 @@ def _call_llm_json_mode(
 
 @dataclass
 class _AttemptResult:
-    extraction: InvoiceExtraction | None
+    extraction: ResponseModelT | None
     input_tokens: int
     output_tokens: int
     parse_error: str | None  # set when the call succeeded but output didn't validate
 
 
-def _attempt(call) -> tuple[_AttemptResult | None, openai.OpenAIError | None]:
+def _attempt[T: BaseModel](
+    call, response_model: type[T]
+) -> tuple[_AttemptResult | None, openai.OpenAIError | None]:
     """Runs one LLM call attempt (already wrapped in tenacity retry by the
     caller). Returns (result, None) once the call itself succeeds
     (result.parse_error set if the content didn't validate), or
@@ -204,43 +222,31 @@ def _attempt(call) -> tuple[_AttemptResult | None, openai.OpenAIError | None]:
     output_tokens = usage.completion_tokens if usage else 0
     content = response.choices[0].message.content
     try:
-        extraction = InvoiceExtraction.model_validate_json(content)
+        extraction = response_model.model_validate_json(content)
         return _AttemptResult(extraction, input_tokens, output_tokens, None), None
     except (ValidationError, json.JSONDecodeError) as exc:
         return _AttemptResult(None, input_tokens, output_tokens, str(exc)), None
 
 
-def extract_with_llm(
-    pages: list, heuristic_result: HeuristicResult, settings: Settings
+def _run_cascade[T: BaseModel](
+    client: openai.OpenAI,
+    model: str,
+    system_prompt: str,
+    user_input: str,
+    response_model: type[T],
+    schema_name: str,
 ) -> LlmExtractionOutcome:
-    """Calls the configured LLM provider to extract invoice fields from
-    one segment's text. Does NOT call grounding.verify_field itself --
-    the caller (extract_invoice) does, so there's exactly one call site
-    for the grounding verifier on header fields.
-
-    Tries strict structured-output mode first, falling back to JSON mode
+    """Tries strict structured-output mode first, falling back to JSON mode
     plus exactly one repair retry (the validation error from the prior
     attempt appended to the next prompt) on invalid output -- SPEC §6.3's
     required fallback. Verified live against this project's actual
     Ollama/model combo that this path is genuinely exercised: a "strict"
     request was accepted (200 OK) but returned content that didn't match
     the schema's intent, not just a hypothetical the fallback defends
-    against on paper.
+    against on paper. Generic over `response_model` so both invoice
+    extraction and header mapping share this exact cascade instead of two
+    copies that could drift.
     """
-    client = openai.OpenAI(
-        base_url=settings.llm_base_url,
-        # openai==3.65.0 raises at construction time if api_key resolves
-        # falsy (verified live: it enforces non-empty credentials by
-        # default even though the constructor's type hint allows None).
-        # Ollama's OpenAI-compatible endpoint ignores the key entirely,
-        # so any non-empty placeholder satisfies the SDK without being a
-        # real secret.
-        api_key=settings.llm_api_key or "not-required-by-this-provider",
-        timeout=settings.llm_request_timeout_s,
-    )
-    system_prompt = _system_prompt()
-    user_input = build_prompt_input(pages, settings.max_llm_input_tokens)
-
     retrying = retry(
         retry=retry_if_exception(_is_retryable),
         wait=wait_random_exponential(multiplier=1, max=20),
@@ -273,13 +279,13 @@ def extract_with_llm(
 
     start = time.monotonic()
     attempts = [
-        lambda: _call_llm_strict(client, settings.llm_model, system_prompt, user_input),
-        lambda: _call_llm_json_mode(client, settings.llm_model, system_prompt, user_input, None),
+        lambda: _call_llm_strict(client, model, system_prompt, user_input, response_model, schema_name),
+        lambda: _call_llm_json_mode(client, model, system_prompt, user_input, None),
     ]
 
     last_parse_error: str | None = None
     for call in attempts:
-        result, call_error = _attempt(retrying(call))
+        result, call_error = _attempt(retrying(call), response_model)
         if call_error is not None:
             return error_outcome(call_error)
         if result.extraction is not None:
@@ -291,9 +297,9 @@ def extract_with_llm(
     # included, per SPEC §6.3. Verified live against this project's
     # actual Ollama/model combo that this path is genuinely exercised.
     def repair_call():
-        return _call_llm_json_mode(client, settings.llm_model, system_prompt, user_input, last_parse_error)
+        return _call_llm_json_mode(client, model, system_prompt, user_input, last_parse_error)
 
-    result, call_error = _attempt(retrying(repair_call))
+    result, call_error = _attempt(retrying(repair_call), response_model)
     if call_error is not None:
         return error_outcome(call_error)
     if result.extraction is not None:
@@ -309,4 +315,61 @@ def extract_with_llm(
         latency_ms=elapsed_ms(),
         status="INVALID_OUTPUT",
         error=result.parse_error,
+    )
+
+
+def _build_llm_client(settings: Settings) -> openai.OpenAI:
+    return openai.OpenAI(
+        base_url=settings.llm_base_url,
+        # openai==3.65.0 raises at construction time if api_key resolves
+        # falsy (verified live: it enforces non-empty credentials by
+        # default even though the constructor's type hint allows None).
+        # Ollama's OpenAI-compatible endpoint ignores the key entirely,
+        # so any non-empty placeholder satisfies the SDK without being a
+        # real secret.
+        api_key=settings.llm_api_key or "not-required-by-this-provider",
+        timeout=settings.llm_request_timeout_s,
+    )
+
+
+def extract_with_llm(
+    pages: list, heuristic_result: HeuristicResult, settings: Settings
+) -> LlmExtractionOutcome:
+    """Calls the configured LLM provider to extract invoice fields from
+    one segment's text. Does NOT call grounding.verify_field itself --
+    the caller (extract_invoice) does, so there's exactly one call site
+    for the grounding verifier on header fields."""
+    client = _build_llm_client(settings)
+    system_prompt = _system_prompt()
+    user_input = build_prompt_input(pages, settings.max_llm_input_tokens)
+    return _run_cascade(
+        client, settings.llm_model, system_prompt, user_input, InvoiceExtraction, "invoice_extraction"
+    )
+
+
+_MAX_HEADER_MAPPING_SAMPLE_ROWS = 3
+
+
+def _build_header_mapping_prompt_input(header_row: list[str], sample_rows: list[list]) -> str:
+    """Header row + up to 3 sample rows, SPEC's own "<500 tokens" framing --
+    small enough that no truncation logic is needed at this size."""
+    lines = [f"Header row: {header_row!r}"]
+    for row in sample_rows[:_MAX_HEADER_MAPPING_SAMPLE_ROWS]:
+        lines.append(f"Sample row: {row!r}")
+    return "\n".join(lines)
+
+
+def map_headers_with_llm(
+    header_row: list[str], sample_rows: list[list], settings: Settings
+) -> LlmExtractionOutcome:
+    """SPEC §7's LLM column-mapping fallback: maps a spreadsheet's header
+    row cells to the fixed target field names, used only when the
+    synonym+rapidfuzz mapping (extraction/labels.py) leaves required
+    columns unmapped. Reuses extract_with_llm's exact cascade via
+    _run_cascade rather than a second hand-rolled retry/fallback copy."""
+    client = _build_llm_client(settings)
+    system_prompt = _read_prompt(_HEADER_MAPPING_PROMPT_PATH)
+    user_input = _build_header_mapping_prompt_input(header_row, sample_rows)
+    return _run_cascade(
+        client, settings.llm_model, system_prompt, user_input, HeaderMapping, "header_mapping"
     )
