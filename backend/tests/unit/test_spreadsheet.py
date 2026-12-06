@@ -263,6 +263,17 @@ def test_cell_to_date_parses_iso_string():
     assert cell_to_date("2026-10-19", "MDY") == date(2026, 10, 19)
 
 
+def test_cell_to_date_parses_isoformat_datetime_string():
+    # A real date/datetime cell crosses the Celery task boundary as its
+    # .isoformat() string (JSON has no native date type) -- verified
+    # live this previously came back null end-to-end: a genuine Excel
+    # serial date cell (datetime(2026, 10, 19)) round-tripped through
+    # _cell_to_json into "2026-10-19T00:00:00", which parse_date's format
+    # list doesn't cover, and extract_spreadsheet_invoice silently wrote
+    # a null invoice_date despite the source cell being a real date.
+    assert cell_to_date("2026-10-19T00:00:00", "MDY") == date(2026, 10, 19)
+
+
 def test_cell_to_date_none_for_unparseable_value():
     assert cell_to_date("not a date", "MDY") is None
     assert cell_to_date(None, "MDY") is None

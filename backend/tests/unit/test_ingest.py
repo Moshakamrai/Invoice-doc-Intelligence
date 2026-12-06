@@ -7,10 +7,11 @@ None of these need a running database.
 
 from pathlib import Path
 
+import openpyxl
 import pytest
 
 from app.config import Settings
-from app.services.ingest import detect_file_kind, extension_mismatch, validate_by_kind
+from app.services.ingest import detect_file_kind, extension_mismatch, validate_by_kind, validate_xlsx
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "corrupt"
 settings = Settings(_env_file=None)
@@ -60,6 +61,24 @@ def test_broken_zip_xlsx_is_corrupted():
     status, result = _check("broken_zip.xlsx")
     assert status == "CORRUPTED"
     assert "ZIP" in result.reason
+
+
+def test_valid_xlsx_accepted_despite_part_suffix_temp_filename(tmp_path):
+    # Real uploads are validated against a "{uuid}.part" temp file, not a
+    # ".xlsx"-suffixed one (see ingest.py's stream_upload). openpyxl
+    # rejects load_workbook(path) purely by filename suffix, before
+    # looking at content at all -- verified live this previously marked
+    # every genuinely valid XLSX upload CORRUPTED regardless of its real
+    # content, since the gatekeeper always validates the ".part" file.
+    workbook_path = tmp_path / "real-upload-id.part"
+    wb = openpyxl.Workbook()
+    wb.active.append(["Invoice Number", "Total"])
+    wb.active.append(["INV-1", 100.0])
+    wb.save(workbook_path)
+
+    result = validate_xlsx(workbook_path, max_unzipped_mb=2000)
+    assert result.accepted
+    assert result.total_pages == 1
 
 
 def test_unsupported_docx_is_rejected_with_real_type_name():

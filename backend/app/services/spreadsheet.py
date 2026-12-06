@@ -310,6 +310,17 @@ def cell_to_date(value, date_order) -> date | None:
     if isinstance(value, date):
         return value
     if isinstance(value, str):
+        # A real date/datetime cell read by parse_workbook crosses the
+        # Celery task boundary as its .isoformat() string (JSON has no
+        # native date type) -- e.g. "2026-10-19T00:00:00". parse_date's
+        # own format list doesn't cover that shape (it's tuned for text
+        # actually printed in a document, not a Python isoformat
+        # round-trip), so try it directly first. Falls back to parse_date
+        # for a cell that was always a plain string in the source file.
+        try:
+            return datetime.fromisoformat(value).date()
+        except ValueError:
+            pass
         parsed, _ = parse_date(value, date_order)
         return parsed
     return None

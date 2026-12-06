@@ -186,9 +186,16 @@ def validate_xlsx(temp_path: Path, max_unzipped_mb: int) -> ValidationResult:
         return ValidationResult(False, "CORRUPTED", f"Broken ZIP archive (not a valid XLSX): {exc}")
 
     try:
-        wb = openpyxl.load_workbook(temp_path, read_only=True)
-        total_pages = len(wb.sheetnames)
-        wb.close()
+        # openpyxl rejects a path by its filename suffix alone, before
+        # even looking at the content -- temp files are named
+        # "{uuid}.part", an extension it doesn't recognize. Passing an
+        # open binary file object instead of the path sidesteps that
+        # suffix check entirely (verified live: identical bytes, ".xlsx"
+        # vs ".part" name, only the path form fails).
+        with temp_path.open("rb") as f:
+            wb = openpyxl.load_workbook(f, read_only=True)
+            total_pages = len(wb.sheetnames)
+            wb.close()
     except Exception as exc:
         return ValidationResult(False, "CORRUPTED", f"Unreadable XLSX workbook: {exc}")
 
