@@ -13,6 +13,7 @@ import pytesseract
 from PIL import Image
 from rapidocr import RapidOCR
 
+from app.services.layout import WordBox, group_words_into_lines, join_lines_to_text
 from app.services.preprocess import preprocess_page
 
 MIN_DIGITAL_CHAR_COUNT = 40
@@ -32,13 +33,6 @@ def _get_rapidocr_engine() -> RapidOCR:
     if _rapidocr_engine is None:
         _rapidocr_engine = RapidOCR()
     return _rapidocr_engine
-
-
-@dataclass
-class WordBox:
-    text: str
-    bbox: tuple[float, float, float, float]  # normalized x1, y1, x2, y2 in 0..1
-    confidence: float | None = None  # OCR only; None for digital text
 
 
 @dataclass
@@ -64,30 +58,12 @@ def text_quality(text: str) -> float:
 
 def _group_words_into_lines(words: list[WordBox]) -> str:
     """Groups words into lines by vertical bbox overlap, sorts lines
-    top-to-bottom and words left-to-right within a line, per SPEC §4.5."""
-    if not words:
-        return ""
-
-    sorted_words = sorted(words, key=lambda w: (w.bbox[1], w.bbox[0]))
-    lines: list[list[WordBox]] = []
-    for word in sorted_words:
-        placed = False
-        for line in lines:
-            last = line[-1]
-            overlap = min(word.bbox[3], last.bbox[3]) - max(word.bbox[1], last.bbox[1])
-            line_height = min(word.bbox[3] - word.bbox[1], last.bbox[3] - last.bbox[1])
-            if line_height > 0 and overlap / line_height > 0.5:
-                line.append(word)
-                placed = True
-                break
-        if not placed:
-            lines.append([word])
-
-    lines.sort(key=lambda line: min(w.bbox[1] for w in line))
-    for line in lines:
-        line.sort(key=lambda w: w.bbox[0])
-
-    return "\n".join(" ".join(w.text for w in line) for line in lines)
+    top-to-bottom and words left-to-right within a line, per SPEC §4.5.
+    Thin wrapper kept for this module's own call sites and existing
+    tests; the actual grouping algorithm lives in services/layout.py so
+    extraction/heuristic.py (M5) can reuse it for line-item table rows
+    without reimplementing the vertical-overlap matching."""
+    return join_lines_to_text(group_words_into_lines(words))
 
 
 def extract_digital_page(page: pymupdf.Page) -> PageResult | None:
