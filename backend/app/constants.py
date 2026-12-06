@@ -57,3 +57,18 @@ LLM_CALL_STATUSES = ("OK", "ERROR", "INVALID_OUTPUT")
 # Celery queue names (SPEC §1: cpu = render/OCR/parse/segment/validate/embed, io = LLM calls)
 QUEUE_CPU = "cpu"
 QUEUE_IO = "io"
+
+# The four fields SPEC §8's MISSING_REQUIRED_FIELD rule treats as required.
+# Single source of truth for merge.py's overall_confidence (= min over
+# exactly these) and the eventual M8 validator, so the same list is never
+# hand-typed in two places where it could silently drift.
+REQUIRED_INVOICE_FIELDS = ("invoice_number", "invoice_date", "supplier_name", "total")
+
+# SPEC §6.5: field_confidence = method_prior * match_score * source_quality.
+# "llm" is unused until M6 -- a constant definition, not executable stub
+# logic, so it doesn't trip CLAUDE.md's no-stubs rule.
+METHOD_PRIORS = {
+    "label_anchored": 0.95,
+    "positional": 0.80,
+    "llm": 0.90,
+}
