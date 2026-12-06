@@ -4,6 +4,7 @@ Every field has a safe default so the app boots with no `.env` file at all
 (priority #1 in CLAUDE.md: `docker compose up --build` must work out of the box).
 """
 
+from decimal import Decimal
 from functools import lru_cache
 from typing import Literal
 
@@ -26,8 +27,13 @@ class Settings(BaseSettings):
     llm_base_url: str = "http://host.docker.internal:11434/v1"
     llm_model: str = "qwen2.5:7b-instruct"
     llm_api_key: str = ""
-    llm_price_input_per_m: float = 0.0
-    llm_price_output_per_m: float = 0.0
+    # Decimal, not float: these multiply directly into llm_calls.cost_usd,
+    # which is NUMERIC(10,6) end to end (CLAUDE.md's money rule makes no
+    # exception for a price constant just because it comes from an env var).
+    llm_price_input_per_m: Decimal = Decimal("0")
+    llm_price_output_per_m: Decimal = Decimal("0")
+    max_llm_input_tokens: int = 6000
+    llm_request_timeout_s: int = 60
 
     # --- Embeddings ------------------------------------------------------------
     embedding_provider: Literal["local", "openai"] = "local"
