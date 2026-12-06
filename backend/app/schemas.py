@@ -1,7 +1,7 @@
 """Pydantic request/response models for the REST API (SPEC §11)."""
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict
@@ -93,3 +93,44 @@ class DocumentPageDetail(BaseModel):
     deskew_angle: float | None
     status: str
     error_reason: str | None
+
+
+class LineItemDetail(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    line_order: int
+    description: str | None
+    quantity: Decimal | None
+    unit_price: Decimal | None
+    line_total: Decimal | None
+    source_page: int | None
+    confidence: float | None
+    bbox: dict | None
+
+
+class InvoiceDetail(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    document_id: uuid.UUID
+    segment_index: int
+    source_page_start: int
+    source_page_end: int
+    invoice_number: str | None
+    invoice_date: date | None
+    supplier_name: str | None
+    customer_name: str | None
+    currency: str | None
+    subtotal: Decimal | None
+    tax: Decimal | None
+    total: Decimal | None
+    extraction_method: str | None
+    overall_confidence: float | None
+    field_metadata: dict
+    requires_manual_review: bool
+    is_manually_verified: bool
+    line_items: list[LineItemDetail]
+
+
+class InvoiceListResponse(BaseModel):
+    items: list[InvoiceDetail]
