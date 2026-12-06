@@ -9,7 +9,7 @@ Validation and indexing land in M8-M9.
 import math
 import os
 import uuid
-from datetime import date
+from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 import numpy as np
@@ -30,8 +30,9 @@ from app.models import (
     InvoiceLineItem,
     LlmCall,
     ProcessingAuditLog,
+    ValidationIssue,
 )
-from app.services import progress, segmenter
+from app.services import progress, segmenter, spreadsheet
 from app.services.extraction import grounding, heuristic, llm, merge
 from app.services.router_ocr import route_page
 from app.workers.celery_app import celery_app
@@ -610,10 +611,9 @@ def after_fields(_segment_results: list[dict], document_id: str) -> None:
 @celery_app.task(name="process_document")
 def process_document(document_id: str) -> None:
     """Pipeline entry point (SPEC §2). PDF/IMAGE documents fan out across
-    page batches; spreadsheets get an honestly-scoped stub until M7 builds
-    the real parse_spreadsheet path (there is no "page" concept for them,
-    so forcing them through the page-batch logic would be actively wrong,
-    not just incomplete).
+    page batches; spreadsheets have no "page" concept so they get their
+    own parse_spreadsheet entry point instead of being forced through the
+    page-batch logic.
     """
     settings = get_settings()
     with SyncSessionLocal() as session:
@@ -627,14 +627,8 @@ def process_document(document_id: str) -> None:
         if file_kind in ("XLSX", "XLS", "CSV"):
             document.status = "PROCESSING"
             document.pipeline_stage = "INGEST"
-            session.add(
-                ProcessingAuditLog(
-                    document_id=document.id,
-                    event_type="SPREADSHEET_PIPELINE_NOT_YET_IMPLEMENTED",
-                    notes="Spreadsheet parsing lands in M7.",
-                )
-            )
             session.commit()
+            parse_spreadsheet.delay(document_id)
             return
 
         document.status = "PROCESSING"
@@ -665,3 +659,428 @@ def process_document(document_id: str) -> None:
         num_batches=num_batches,
         chord_id=getattr(chord_result, "id", None),
     )
+
+
+def _cell_to_json(value) -> object:
+    """Celery/Redis serialize task args as JSON -- a raw cell can be a
+    date/datetime/Decimal (from openpyxl/xlrd), none of which are
+    JSON-native, so every cell is stringified before crossing the task
+    boundary. extract_spreadsheet_invoice re-parses strings back via
+    spreadsheet.cell_to_date/cell_to_decimal exactly like it would for an
+    original string cell -- no information is lost since ISO-format
+    dates and plain decimal strings round-trip exactly."""
+    if value is None:
+        return None
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    return value
+
+
+def _upsert_spreadsheet_page(
+    session, *, document_id, page_number: int, sheet_name: str, window: "spreadsheet.RowWindow"
+) -> None:
+    stmt = pg_insert(DocumentPage).values(
+        document_id=document_id,
+        page_number=page_number,
+        sheet_name=sheet_name,
+        row_start=window.row_start,
+        row_end=window.row_end,
+        extraction_tier="SPREADSHEET",
+        raw_text=window.raw_text,
+        layout_blocks=[],
+        status="DONE",
+    )
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["document_id", "page_number"],
+        set_={
+            "sheet_name": stmt.excluded.sheet_name,
+            "row_start": stmt.excluded.row_start,
+            "row_end": stmt.excluded.row_end,
+            "extraction_tier": stmt.excluded.extraction_tier,
+            "raw_text": stmt.excluded.raw_text,
+            "status": stmt.excluded.status,
+        },
+    )
+    session.execute(stmt)
+
+
+@celery_app.task(
+    name="parse_spreadsheet",
+    bind=True,
+    autoretry_for=(ConnectionError, OSError),
+    retry_backoff=True,
+    retry_kwargs={"max_retries": 3},
+)
+def parse_spreadsheet(self, document_id: str) -> None:
+    """XLSX/XLS/CSV entry point (SPEC §7), mirroring process_document's
+    PDF/image shape with the page-batch fan-out replaced by a single
+    single-threaded pass (spreadsheet parsing is fast; grouping by
+    invoice number inherently requires seeing every row of a sheet
+    first, so there's no useful unit to fan out at the parse stage --
+    only the per-group extraction stage below fans out).
+
+    page_number (document_pages) and segment_index (extracted_invoices)
+    are both synthesized as single global sequential counters assigned
+    in this one pre-pass, in a fixed deterministic order (sheets in
+    workbook order, windows/groups in row order within a sheet) -- never
+    computed inside the parallel per-group task, so a retry always
+    recomputes the same indices and the upsert-by-(document_id, index)
+    pattern stays idempotent. See PROGRESS.md's M7 decisions #1/#2.
+    """
+    settings = get_settings()
+    with SyncSessionLocal() as session:
+        document = session.get(Document, uuid.UUID(document_id))
+        if document is None:
+            return
+        batch_id = str(document.batch_id) if document.batch_id else None
+
+        try:
+            parsed = spreadsheet.parse_workbook(document.storage_path, document.file_kind)
+        except (ConnectionError, OSError):
+            raise
+        except Exception as exc:
+            document.status = "FAILED"
+            document.pipeline_stage = "DONE"
+            document.error_reason = str(exc)
+            session.add(
+                ProcessingAuditLog(
+                    document_id=document.id,
+                    event_type="STAGE_COMPLETED",
+                    notes=f"Spreadsheet parsing failed: {exc}",
+                )
+            )
+            session.commit()
+            progress.finalize(document_id, "FAILED", batch_id=batch_id)
+            return
+
+        page_number = 0
+        segment_index = 0
+        work_items: list[dict] = []
+
+        for sheet in parsed.sheets:
+            for window in spreadsheet.build_row_windows(sheet):
+                page_number += 1
+                _upsert_spreadsheet_page(
+                    session,
+                    document_id=document.id,
+                    page_number=page_number,
+                    sheet_name=sheet.name,
+                    window=window,
+                )
+            sheet_page_number = page_number  # every window of this sheet collapses to its last page_number
+
+            if sheet.header_row is None:
+                continue
+            mapping = spreadsheet.map_columns(sheet.header_row)
+            role = spreadsheet.classify_sheet(mapping)
+            required_mapped = _required_columns_mapped(role, mapping)
+            if not required_mapped and settings.llm_provider != "none":
+                mapping = _maybe_llm_map_headers(sheet, mapping, settings, session, document.id)
+                role = spreadsheet.classify_sheet(mapping)
+
+            if role == "INVOICE_HEADER":
+                groups = spreadsheet.group_invoice_rows(sheet.rows, mapping)
+            elif role == "LINE_ITEMS_ONLY":
+                groups = [spreadsheet.build_line_items_only_group(sheet.rows, mapping)]
+            else:
+                continue
+
+            for group in groups:
+                work_items.append(
+                    {
+                        "segment_index": segment_index,
+                        "sheet_name": sheet.name,
+                        "page_number": sheet_page_number,
+                        "mapping_columns": mapping.columns,
+                        "mapping_header_text": mapping.mapped_header_text,
+                        "invoice_number": group.invoice_number,
+                        "header_row": [
+                            [_cell_to_json(c) for c in row.cells]
+                            for row in sheet.rows
+                            if row.row_index in group.header_row_indices
+                        ],
+                        "line_items": [
+                            {"row_index": r.row_index, "cells": [_cell_to_json(c) for c in r.cells]}
+                            for r in group.line_item_rows
+                        ],
+                        "formula_warnings": group.formula_warnings,
+                        "used_llm_fallback": mapping.used_llm_fallback,
+                    }
+                )
+                segment_index += 1
+
+        document.total_pages = page_number
+        document.extraction_tier = "SPREADSHEET"
+        document.pipeline_stage = "FIELD_EXTRACTION"
+        session.commit()
+
+    progress.set_stage(
+        document_id, "FIELD_EXTRACTION", message="Extracting invoice fields", batch_id=batch_id
+    )
+
+    if not work_items:
+        _finalize_no_invoices(document_id, batch_id)
+        return
+
+    group_tasks = [
+        extract_spreadsheet_invoice.s(document_id, item) for item in work_items
+    ]
+    chord(group_tasks)(after_spreadsheet_fields.s(document_id))
+
+
+def _required_columns_mapped(role: str, mapping: "spreadsheet.ColumnMapping") -> bool:
+    if role == "INVOICE_HEADER":
+        return mapping.columns["invoice_number"] is not None
+    if role == "LINE_ITEMS_ONLY":
+        return all(mapping.columns[f] is not None for f in ("quantity", "unit_price", "line_total"))
+    return True
+
+
+def _maybe_llm_map_headers(
+    sheet: "spreadsheet.ParsedSheet", mapping: "spreadsheet.ColumnMapping", settings, session, document_id
+) -> "spreadsheet.ColumnMapping":
+    """SPEC §7's LLM column-mapping fallback: called only when the
+    synonym+rapidfuzz mapping left a required column unmapped. Merges
+    any newly-resolved columns into the existing mapping rather than
+    replacing it outright, so a column the cheap path already mapped
+    correctly is never second-guessed by a weaker local model."""
+    sample_rows = [[_cell_to_json(c) for c in r.cells] for r in sheet.rows[:3]]
+    outcome = llm.map_headers_with_llm(sheet.header_row, sample_rows, settings)
+
+    session.add(
+        LlmCall(
+            document_id=document_id,
+            purpose="HEADER_MAPPING",
+            provider=settings.llm_provider,
+            model=settings.llm_model,
+            prompt_version=llm.HEADER_MAPPING_PROMPT_VERSION,
+            input_tokens=outcome.input_tokens,
+            output_tokens=outcome.output_tokens,
+            latency_ms=outcome.latency_ms,
+            status=outcome.status,
+            error=outcome.error,
+        )
+    )
+
+    if outcome.extraction is None:
+        return mapping
+
+    merged_columns = dict(mapping.columns)
+    merged_header_text = dict(mapping.mapped_header_text)
+    for field_name in spreadsheet.TARGET_FIELDS:
+        if merged_columns.get(field_name) is not None:
+            continue
+        header_text = getattr(outcome.extraction, field_name, None)
+        if not header_text or header_text not in sheet.header_row:
+            continue
+        merged_columns[field_name] = sheet.header_row.index(header_text)
+        merged_header_text[field_name] = header_text
+
+    return spreadsheet.ColumnMapping(
+        columns=merged_columns, mapped_header_text=merged_header_text, used_llm_fallback=True
+    )
+
+
+def _spreadsheet_field_from_cells(header_row: list[list], mapping_columns: dict, field_name: str):
+    """header_row here is the group's header-field source row(s) (usually
+    exactly one, SPEC's summary-ledger shape) -- the first row that has a
+    value in the mapped column wins."""
+    col = mapping_columns.get(field_name)
+    if col is None:
+        return None
+    for row in header_row:
+        if col < len(row) and row[col] not in (None, ""):
+            return row[col]
+    return None
+
+
+@celery_app.task(name="extract_spreadsheet_invoice")
+def extract_spreadsheet_invoice(document_id: str, work_item: dict) -> dict:
+    """Builds one extracted_invoices row directly from already-mapped
+    spreadsheet columns -- no grounding/heuristic search pass, since a
+    mapped cell's value already *is* the evidence (SPEC §7 doesn't ask
+    for §6.4's grounding pass over spreadsheet cells). overall_confidence
+    is 1.0 for a cleanly synonym/rapidfuzz-mapped sheet, lowered to a
+    documented constant when the LLM fallback had to resolve a column,
+    so an LLM-assisted spreadsheet mapping isn't silently treated as more
+    confident than a heuristic PDF extraction for no reason."""
+    settings = get_settings()
+    mapping_columns = work_item["mapping_columns"]
+    date_order = settings.date_order
+
+    with SyncSessionLocal() as session:
+        document = session.get(Document, uuid.UUID(document_id))
+        if document is None:
+            return {"status": "document_missing"}
+
+        header_rows = work_item["header_row"]
+        invoice_number = work_item["invoice_number"]
+        invoice_date = spreadsheet.cell_to_date(
+            _spreadsheet_field_from_cells(header_rows, mapping_columns, "invoice_date"), date_order
+        )
+        supplier_name = spreadsheet.cell_to_str(
+            _spreadsheet_field_from_cells(header_rows, mapping_columns, "supplier_name")
+        )
+        customer_name = spreadsheet.cell_to_str(
+            _spreadsheet_field_from_cells(header_rows, mapping_columns, "customer_name")
+        )
+        currency = spreadsheet.cell_to_str(
+            _spreadsheet_field_from_cells(header_rows, mapping_columns, "currency")
+        )
+        subtotal = spreadsheet.cell_to_decimal(
+            _spreadsheet_field_from_cells(header_rows, mapping_columns, "subtotal")
+        )
+        tax = spreadsheet.cell_to_decimal(_spreadsheet_field_from_cells(header_rows, mapping_columns, "tax"))
+        total = spreadsheet.cell_to_decimal(
+            _spreadsheet_field_from_cells(header_rows, mapping_columns, "total")
+        )
+
+        requires_manual_review = bool(work_item["formula_warnings"]) or (
+            invoice_number is not None and total is None
+        )
+        overall_confidence = Decimal("0.75") if _used_llm_fallback(work_item) else Decimal("1.0")
+
+        field_metadata = {
+            "mapped_columns": work_item["mapping_header_text"],
+            "used_llm_fallback": _used_llm_fallback(work_item),
+        }
+
+        stmt = pg_insert(ExtractedInvoice).values(
+            document_id=document.id,
+            segment_index=work_item["segment_index"],
+            source_page_start=work_item["page_number"],
+            source_page_end=work_item["page_number"],
+            source_sheet=work_item["sheet_name"],
+            invoice_number=invoice_number,
+            invoice_date=invoice_date,
+            supplier_name=supplier_name,
+            customer_name=customer_name,
+            currency=currency,
+            subtotal=subtotal,
+            tax=tax,
+            total=total,
+            extraction_method="SPREADSHEET",
+            overall_confidence=overall_confidence,
+            field_metadata=field_metadata,
+            requires_manual_review=requires_manual_review,
+        )
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["document_id", "segment_index"],
+            set_={
+                "source_page_start": stmt.excluded.source_page_start,
+                "source_page_end": stmt.excluded.source_page_end,
+                "source_sheet": stmt.excluded.source_sheet,
+                "invoice_number": stmt.excluded.invoice_number,
+                "invoice_date": stmt.excluded.invoice_date,
+                "supplier_name": stmt.excluded.supplier_name,
+                "customer_name": stmt.excluded.customer_name,
+                "currency": stmt.excluded.currency,
+                "subtotal": stmt.excluded.subtotal,
+                "tax": stmt.excluded.tax,
+                "total": stmt.excluded.total,
+                "extraction_method": stmt.excluded.extraction_method,
+                "overall_confidence": stmt.excluded.overall_confidence,
+                "field_metadata": stmt.excluded.field_metadata,
+                "requires_manual_review": stmt.excluded.requires_manual_review,
+            },
+        ).returning(ExtractedInvoice.id)
+        invoice_id = session.execute(stmt).scalar_one()
+
+        _replace_spreadsheet_line_items(
+            session,
+            invoice_id=invoice_id,
+            sheet_name=work_item["sheet_name"],
+            line_items=work_item["line_items"],
+            mapping_columns=mapping_columns,
+        )
+
+        for field_name in work_item["formula_warnings"]:
+            session.add(
+                ValidationIssue(
+                    document_id=document.id,
+                    invoice_id=invoice_id,
+                    rule_code=spreadsheet.FORMULA_NOT_CALCULATED,
+                    severity="WARNING",
+                    field_name=field_name,
+                    message=(
+                        f"Field '{field_name}' comes from a formula cell with no cached value "
+                        "(the workbook was saved without Excel recalculating it)."
+                    ),
+                )
+            )
+
+        session.commit()
+
+    return {
+        "status": "ok",
+        "segment_index": work_item["segment_index"],
+        "requires_manual_review": requires_manual_review,
+    }
+
+
+def _used_llm_fallback(work_item: dict) -> bool:
+    return bool(work_item.get("used_llm_fallback", False))
+
+
+def _cell_at(cells: list, col: int | None):
+    return cells[col] if col is not None and col < len(cells) else None
+
+
+def _replace_spreadsheet_line_items(
+    session, *, invoice_id: uuid.UUID, sheet_name: str, line_items: list[dict], mapping_columns: dict
+) -> None:
+    session.query(InvoiceLineItem).filter(InvoiceLineItem.invoice_id == invoice_id).delete()
+    desc_col = mapping_columns.get("description")
+    qty_col = mapping_columns.get("quantity")
+    price_col = mapping_columns.get("unit_price")
+    total_col = mapping_columns.get("line_total")
+
+    for i, item in enumerate(line_items):
+        cells = item["cells"]
+        session.add(
+            InvoiceLineItem(
+                invoice_id=invoice_id,
+                line_order=i,
+                description=spreadsheet.cell_to_str(_cell_at(cells, desc_col)),
+                quantity=spreadsheet.cell_to_decimal(_cell_at(cells, qty_col)),
+                unit_price=spreadsheet.cell_to_decimal(_cell_at(cells, price_col)),
+                line_total=spreadsheet.cell_to_decimal(_cell_at(cells, total_col)),
+                source_page=None,
+                confidence=None,
+                bbox={"sheet": sheet_name, "row": item["row_index"], "col": desc_col},
+            )
+        )
+
+
+@celery_app.task(name="after_spreadsheet_fields")
+def after_spreadsheet_fields(_group_results: list[dict], document_id: str) -> None:
+    """Chord callback after the extract_spreadsheet_invoice fan-out.
+    Simpler than after_fields: no page-failure-ratio concept for
+    spreadsheets, just whether any invoice needs manual review."""
+    with SyncSessionLocal() as session:
+        document = session.get(Document, uuid.UUID(document_id))
+        if document is None:
+            return
+
+        any_needs_review = (
+            session.scalar(
+                select(func.count())
+                .select_from(ExtractedInvoice)
+                .where(ExtractedInvoice.document_id == document.id, ExtractedInvoice.requires_manual_review)
+            )
+            > 0
+        )
+
+        final_status = "NEEDS_REVIEW" if any_needs_review else "COMPLETED"
+        document.status = final_status
+        document.pipeline_stage = "DONE"
+        session.add(
+            ProcessingAuditLog(
+                document_id=document.id,
+                event_type="STAGE_COMPLETED",
+                notes=f"Spreadsheet field extraction finished: any_needs_review={any_needs_review}.",
+            )
+        )
+        session.commit()
+
+        progress.finalize(document_id, final_status, batch_id=str(document.batch_id))
