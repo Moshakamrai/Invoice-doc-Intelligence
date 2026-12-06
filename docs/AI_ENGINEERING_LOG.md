@@ -458,3 +458,106 @@ correction/reprocess endpoint — needs M8's audit model. A planned integration
 test against the real `data/eval` dataset was dropped after finding the backend
 container has no filesystem access to it at all; covered instead by synthetic
 fixtures and manual spot-checks.
+
+## M6 — LLM extractor, cascade gate, cost tracking
+
+### Tools used
+Claude Code (Sonnet 5), same setup. This milestone needed real infrastructure
+work beyond the repo itself: installing Ollama on the host, relocating Docker
+Desktop's WSL2 disk after the Windows drive ran out of space mid-build, and
+verifying GPU usage directly via `nvidia-smi`.
+
+### Prompts used (paraphrased, in order)
+1. "yeah go" / "yes go" — authorized continuing to M6. Plan mode produced a plan
+   covering the gate, prompt, LLM call cascade, cost tracking, and a pushback
+   section addressing the io-vs-cpu queue question, the SPEC "chunk long
+   segments" requirement, and the Decimal-vs-float price settings.
+2. A clarifying question up front: Ollama wasn't installed or running on this
+   host — build M6 against the real model now, or defer live testing and ship
+   with the LLM call path only unit-tested/mocked? User chose to set up Ollama
+   and test the real path now.
+3. Mid-session, after Docker's image store got corrupted by a full disk: a
+   second clarifying question on how to recover (free space manually, let the
+   AI report what's using space, or relocate Docker's WSL2 disk to a drive with
+   room). User chose the relocation — the more durable fix, since it prevents
+   the same failure recurring for the rest of the project.
+4. "can I play valorant now or will it lag?" / "yeah do that thank you" — the
+   user asked whether GPU-heavy testing would interfere with gaming; agreed to
+   pause anything that calls Ollama/the GPU and continue with non-GPU work
+   (code, unit tests, the `LLM_PROVIDER=none` integration suite) until told
+   otherwise.
+5. "yeah go ahead, done with valorant" — resumed and ran the live Ollama
+   integration tests to close out the milestone.
+
+### What the AI produced
+- `backend/app/prompts/extract_invoice_v1.md`: the versioned system prompt —
+  document text framed explicitly as untrusted data, extract-only-what's-printed,
+  never compute/infer/default, evidence copied verbatim.
+- `backend/app/services/extraction/llm.py`: `should_call_llm` (SPEC §6.3's real
+  gate, including a self-contained line-item math check reusing SPEC §8's own
+  0.01 tolerance since M8's validator doesn't exist yet), `build_prompt_input`
+  ([[PAGE n]] markers, in-order truncation to the token cap), `extract_with_llm`
+  (strict JSON-schema structured output first, JSON-mode-plus-one-repair-retry
+  fallback, tenacity-wrapped retry on 429/5xx).
+- `backend/app/workers/tasks.py`: `extract_invoice` now calls the LLM stage when
+  the gate fires, re-verifies its output through the same `grounding.verify_field`
+  used for the heuristic stage, and passes both to `merge.merge_fields` for real
+  (M5 had only ever called it with the LLM side `None`). `extraction_method` is
+  now derived from the merge result instead of hardcoded; `requires_manual_review`
+  also checks `FIELD_CONFLICT`. New `record_llm_call` persists one `llm_calls`
+  row per call and accumulates the document's running token/cost totals.
+- `backend/app/config.py`: `llm_price_input_per_m`/`llm_price_output_per_m`
+  changed from `float` to `Decimal`, `max_llm_input_tokens` and
+  `llm_request_timeout_s` added per SPEC's defaults.
+- `openai==3.65.0` added to `requirements.txt` (verified live against PyPI).
+- 24 new unit tests (gate conditions, prompt truncation, the full call-and-repair
+  cascade against a mocked `openai` client, Decimal price-setting parsing) and 3
+  new integration tests against a real, locally-running Ollama instance, gated
+  behind `OLLAMA_LIVE_TEST=1` so a fresh clone or CI without Ollama never breaks.
+- Real infrastructure: Ollama installed via `winget`, `qwen2.5:7b-instruct`
+  pulled (confirmed resident in the host's 6GB GPU via `nvidia-smi`, not a
+  silent CPU fallback), and Docker Desktop's WSL2 disk relocated from C: to D:
+  after a full-disk corruption event mid-milestone.
+
+### What the human (owner) should verify independently
+- Read `extraction/llm.py`'s `extract_with_llm` end to end alongside
+  `tasks.py`'s updated `extract_invoice` — the re-grounding step (running the
+  LLM's raw output back through the exact same verifier the heuristic stage
+  uses) is the single most interview-relevant design decision in this milestone,
+  and it's easy to describe wrong if you haven't traced the actual call order.
+- Re-run the three live-Ollama tests yourself (`OLLAMA_LIVE_TEST=1`,
+  `LLM_PROVIDER=ollama`) and look at the real `llm_calls` rows in Postgres, not
+  just the test's pass/fail — the actual tokens, latency, and the fact that the
+  clean-invoice case produces zero rows are the real proof this milestone works,
+  not the green checkmark alone.
+- Decide whether the 6GB-VRAM `qwen2.5:7b-instruct` choice is right for your
+  actual hardware going forward, or whether `qwen2.5:3b-instruct` is a safer
+  default to document for anyone else running this project.
+
+### Bugs found during this milestone (see PROGRESS.md "Owner notes" for full detail)
+1. `openai==3.65.0`'s client raises `OpenAIError` at construction time if
+   `api_key` resolves falsy, despite its own type hint allowing `None` — caught
+   by a unit test before it ever reached a live call against Ollama (which has
+   no real key to give it). Fixed with a non-empty placeholder string.
+2. Verified live that Ollama's `strict: true` structured-output mode is accepted
+   (HTTP 200) but does not guarantee the response content matches the schema's
+   *semantic* intent, only its JSON *shape* — a test call asking for a plain
+   decimal amount got back a full sentence instead. This is the concrete,
+   measured justification for SPEC's required JSON-mode-plus-repair-retry
+   fallback actually being necessary for this project's real model, not
+   defensive code against a hypothetical weaker provider.
+3. (Infrastructure, not application code) C: ran completely out of disk space
+   mid-build, which corrupted Docker's own containerd content store
+   (`input/output error` reading its own image blobs). Root-caused via the
+   installer's own log file rather than guessed at; fixed by relocating
+   Docker Desktop's WSL2 virtual disk to a drive with room, which also
+   permanently prevents the same failure recurring.
+
+### Not done in this milestone (by design)
+SPEC §6.3's "chunk over long segments beyond MAX_LLM_INPUT_TOKENS" behavior is
+not built — this project's eval dataset's segments are realistically 1-5 pages,
+so true chunking logic would have no real fixture to honestly exercise it
+against; `build_prompt_input` truncates in-order instead, with a structured log
+line when it actually does. No real validator yet (§8, M8) — the line-item math
+check this milestone needed for its own gate logic is intentionally narrow and
+self-contained so M8 can reuse it rather than duplicate it.
