@@ -21,7 +21,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.config import get_settings
-from app.constants import REQUIRED_INVOICE_FIELDS
+from app.constants import FORMULA_NOT_CALCULATED, REQUIRED_INVOICE_FIELDS
 from app.database import SyncSessionLocal
 from app.models import (
     Document,
@@ -999,7 +999,7 @@ def extract_spreadsheet_invoice(document_id: str, work_item: dict) -> dict:
                 ValidationIssue(
                     document_id=document.id,
                     invoice_id=invoice_id,
-                    rule_code=spreadsheet.FORMULA_NOT_CALCULATED,
+                    rule_code=FORMULA_NOT_CALCULATED,
                     severity="WARNING",
                     field_name=field_name,
                     message=(

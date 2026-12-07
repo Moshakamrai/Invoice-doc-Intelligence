@@ -30,11 +30,6 @@ HEADER_SCAN_ROWS = 20
 MIN_NON_EMPTY_HEADER_CELLS = 3
 MIN_SYNONYM_HITS = 2
 
-# SPEC §7's own validation rule, written here (not constants.py) because
-# this is the first rule_code this project writes at all -- M8 hasn't
-# built the real validator yet. See PROGRESS.md M7 decisions log.
-FORMULA_NOT_CALCULATED = "FORMULA_NOT_CALCULATED"
-
 # The target field names a header cell can map to, matching
 # extraction/schemas.py's HeaderMapping fields and labels.COLUMN_SYNONYMS's
 # keys exactly.

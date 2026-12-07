@@ -72,3 +72,75 @@ METHOD_PRIORS = {
     "positional": 0.80,
     "llm": 0.90,
 }
+
+# validation_issues.rule_code (SPEC §8's full table). FORMULA_NOT_CALCULATED
+# is SPEC §7's own row-handling warning (written by services/spreadsheet.py
+# at parse time, before this table existed as a real enum) -- included here
+# now that there's a real rule-code registry, not a one-off local constant.
+VALIDATION_RULE_CODES = (
+    "MISSING_REQUIRED_FIELD",
+    "MISSING_OPTIONAL_FIELD",
+    "INVALID_NUMERIC",
+    "INVALID_DATE",
+    "LINE_ITEM_MATH_MISMATCH",
+    "SUBTOTAL_MISMATCH",
+    "TOTAL_MISMATCH",
+    "TAX_RATE_ANOMALY",
+    "DUPLICATE_INVOICE",
+    "POSSIBLE_DUPLICATE",
+    "CURRENCY_UNKNOWN",
+    "UNGROUNDED_VALUE",
+    "LOW_CONFIDENCE",
+    "FIELD_CONFLICT",
+    "PAGE_EXTRACTION_FAILED",
+    "LOW_OCR_QUALITY",
+    "FORMULA_NOT_CALCULATED",
+)
+
+FORMULA_NOT_CALCULATED = "FORMULA_NOT_CALCULATED"
+
+# Fixed severity per rule code, per SPEC §8's table exactly (TOTAL_MISMATCH's
+# tax-may-be-missing downgrade to WARNING is a validator-time exception
+# handled in code, not representable as a single fixed severity here).
+RULE_SEVERITIES = {
+    "MISSING_REQUIRED_FIELD": "ERROR",
+    "MISSING_OPTIONAL_FIELD": "INFO",
+    "INVALID_NUMERIC": "ERROR",
+    "INVALID_DATE": "WARNING",
+    "LINE_ITEM_MATH_MISMATCH": "ERROR",
+    "SUBTOTAL_MISMATCH": "ERROR",
+    "TOTAL_MISMATCH": "ERROR",
+    "TAX_RATE_ANOMALY": "WARNING",
+    "DUPLICATE_INVOICE": "ERROR",
+    "POSSIBLE_DUPLICATE": "WARNING",
+    "CURRENCY_UNKNOWN": "WARNING",
+    "UNGROUNDED_VALUE": "WARNING",
+    "LOW_CONFIDENCE": "WARNING",
+    "FIELD_CONFLICT": "WARNING",
+    "PAGE_EXTRACTION_FAILED": "ERROR",
+    "LOW_OCR_QUALITY": "WARNING",
+    "FORMULA_NOT_CALCULATED": "WARNING",
+}
+
+# Severities that set extracted_invoices.requires_manual_review / flip a
+# document's final status away from COMPLETED when any issue is open.
+# CRITICAL never appears as a fixed severity above (no rule in the table
+# uses it) -- kept here anyway since the DB CHECK constraint and SPEC's own
+# "any open ERROR/CRITICAL" wording both allow a future manually-escalated
+# issue to use it. See PROGRESS.md's M8 decisions log.
+BLOCKING_SEVERITIES = ("ERROR", "CRITICAL")
+
+# ISO 4217 currency codes recognized by the validator's CURRENCY_UNKNOWN rule.
+# Deliberately separate from extraction/labels.py's ISO_CURRENCY_CODES, which
+# is a small, narrow list of codes the heuristic extractor's free-text search
+# looks for directly in document text -- a different scope (what the
+# extractor searches for vs. what the validator considers a legitimate code)
+# that would be misleading to conflate under one name.
+ISO_4217_CODES = (
+    "USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD", "CNY", "HKD",
+    "SGD", "SEK", "NOK", "DKK", "PLN", "CZK", "HUF", "RON", "BGN", "ISK",
+    "TRY", "RUB", "INR", "IDR", "KRW", "MYR", "PHP", "THB", "VND", "ZAR",
+    "MXN", "BRL", "ARS", "CLP", "COP", "PEN", "ILS", "AED", "SAR", "QAR",
+    "KWD", "BHD", "OMR", "JOD", "EGP", "NGN", "KES", "GHS", "PKR", "BDT",
+    "LKR", "TWD", "UAH", "KZT", "XAF", "XOF",
+)

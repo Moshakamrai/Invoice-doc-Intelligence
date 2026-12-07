@@ -4,6 +4,7 @@ Every field has a safe default so the app boots with no `.env` file at all
 (priority #1 in CLAUDE.md: `docker compose up --build` must work out of the box).
 """
 
+from datetime import date
 from decimal import Decimal
 from functools import lru_cache
 from typing import Literal
@@ -48,6 +49,22 @@ class Settings(BaseSettings):
     review_confidence_threshold: float = 0.75
     date_order: Literal["MDY", "DMY", "YMD"] = "MDY"
     dollar_sign_currency: str = "USD"
+
+    # --- Validation tolerances (SPEC §8) --------------------------------------------
+    # Replaces llm.py's informally-duplicated 0.01 (M6 flagged this as
+    # provisional pending a real validator; this is that validator's real
+    # source of truth, and llm.py's gate now imports it from here too).
+    line_item_math_tolerance: Decimal = Decimal("0.01")
+    total_mismatch_tolerance: Decimal = Decimal("0.02")
+    tax_rate_min: Decimal = Decimal("0")
+    tax_rate_max: Decimal = Decimal("0.25")
+    # SPEC says POSSIBLE_DUPLICATE needs "same ... date" -- exact match is
+    # the literal reading; 0 keeps that, override-able without a code change.
+    duplicate_date_tolerance_days: int = 0
+    max_amount: Decimal = Decimal("1000000000")
+    min_valid_date: date = date(2000, 1, 1)
+    max_future_days: int = 30
+    watchdog_timeout_minutes: int = 30
 
     # --- Demo data -----------------------------------------------------------------
     seed_demo: bool = True
