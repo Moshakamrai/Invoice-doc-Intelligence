@@ -3,7 +3,7 @@
 Claude Code updates this file at the end of every milestone. The owner reads it before each session.
 
 ## Current milestone
-M11 (M1-M10 complete)
+M12 (M1-M11 complete)
 
 ## Milestones
 - [x] M1 Skeleton: compose, config, models, Alembic 0001, health/ready, Celery queues, Next.js shell + proxy, Makefile
@@ -16,7 +16,7 @@ M11 (M1-M10 complete)
 - [x] M8 Validation + corrections/audit + reprocess + watchdog (§8, §13)
 - [x] M9 Search + embeddings + cross-verify + export + stats (§9, §10)
 - [x] M10 Security pass (§14)
-- [ ] M11 Frontend: dashboard, upload, live queue
+- [x] M11 Frontend: dashboard, upload, live queue
 - [ ] M12 Frontend: inspector
 - [ ] M13 Frontend: cross-verify + search
 - [ ] M14 Demo seed + CI + README draft (§16, §18)
@@ -87,6 +87,11 @@ M11 (M1-M10 complete)
 | 2026-12-07 | Rate limiting is scoped to `POST /documents/upload` only, via `@limiter.limit(...)` on that one route, not a blanket API-wide limiter | SPEC's literal wording is "upload rate limit per key" — singular, specific to uploads, the one endpoint that does real work per request (disk I/O, Celery dispatch, eventual LLM cost). A blanket limiter would risk breaking the frontend's own legitimate polling (SSE fallback, `GET /documents/{id}` every 3s per SPEC §12) for no SPEC-mandated benefit | Rate-limit every endpoint (rejected: scope creep beyond SPEC's specific wording, real risk of throttling legitimate polling traffic) |
 | 2026-12-07 | Filenames are sanitized at the Pydantic schema layer (`field_validator("filename")` on `DocumentUploadResult`/`DocumentListItem`/`DocumentDetail`, calling `ingest.py`'s `sanitize_filename_for_display`), not at the storage layer | Verified live: `final_storage_path()` already builds the on-disk path purely from the SHA-256 hash, never the filename — there is no path-traversal risk to fix at storage. The real gap is purely what a client that renders the stored filename sees; a schema-level fix applies automatically to every response path without each router needing to remember to call a sanitizer | Sanitize at ingest time before storing in the DB (rejected: would permanently lose the original filename for audit/debugging purposes, when the actual risk is purely in how a response renders it, not in what's stored) |
 | 2026-12-07 | `backend/tests/conftest.py` gained an autouse fixture that clears the rate-limit Redis namespace before every test | Caught live: a full `pytest tests/ -q` run went from 319 passing/0 unrelated failures to 28 spurious 429 failures the moment the upload rate limit was wired in — dozens of integration tests across many files all upload documents using the same shared `dev-local-key`, and later tests in the run inherited earlier tests' hit counts against the same 10/minute bucket. Clearing the counter before each test keeps the limiter's real behavior fully exercised (its own dedicated test still proves the 429 path) without letting it leak across unrelated tests | Raise the default limit high enough that the test suite never hits it (rejected: doesn't fix the underlying shared-global-state problem, just delays when it would resurface, and would weaken the production default for no real reason) |
+| 2026-12-07 | `progress.py`'s `init_progress`/`increment_page`/`set_stage`/`finalize` all now include `"document_id"` in the Redis hash mapping they `hset` | Caught live by reading the real source before building the dashboard against it: the hash's own fields never included `document_id` — it only existed in the Redis key name and pub/sub channel name, which a batch-level SSE subscriber never sees. SPEC's literal "live queue table driven by the batch SSE" is structurally impossible without this. Also confirmed spreadsheet documents (`parse_spreadsheet`) never call `init_progress` at all, so the fix had to go in `set_stage`/`finalize` too, not just `init_progress` — verified via a dedicated integration test that calls `set_stage` with no prior `init_progress` | Add `document_id` only to `init_progress` (rejected: would silently leave every spreadsheet document's progress events unidentifiable, since they never go through that function) |
+| 2026-12-07 | shadcn/ui installed via its real CLI (`npx shadcn@latest init --preset nova`, then `add button card table badge progress dialog sonner`), landing on `@base-ui/react` primitives (not Radix) since that's what the "Nova — Lucide/Geist" preset actually uses today | SPEC's own wording just says "shadcn/ui"; the CLI's current registry structure (presets, not a bare `init`) is different from what might be assumed from memory — verified live rather than hand-writing shadcn-style components, per CLAUDE.md's "inspect, don't guess" rule. All generated dependencies (`@base-ui/react`, `class-variance-authority`, `cn`, `sonner`, `next-themes`, `tw-animate-css`) re-pinned to exact versions after install, since the CLI itself writes caret ranges | Hand-write Radix-based components from memory to match what "shadcn" meant in training data (rejected: proven to risk being stale/wrong, same lesson this project already learned the hard way with backend package versions in M1) |
+| 2026-12-07 | The dashboard's live queue merges one initial `GET /documents` list fetch with live updates from the batch SSE stream, rather than re-polling the list endpoint while an upload is in progress | SPEC §12 is explicit that SSE is the primary mechanism and polling is the documented fallback only — re-polling on an interval while a live SSE connection is already open would contradict that and add needless load for no benefit | Poll `GET /documents` on an interval instead of opening an SSE connection (rejected: contradicts SPEC's specific wording and reintroduces the polling-delay problem SSE exists to avoid) |
+| 2026-12-07 | The review queue (`status=NEEDS_REVIEW`) is sorted by `created_at DESC` (the list endpoint's own default), not by open-error count | `DocumentListItem` carries no open-issue aggregate today — SPEC's "sorted by open errors" would need either a new backend join/count on that schema or N+1 per-row `validation/issues` fetches from the frontend, both out of scope for a frontend milestone. Documented explicitly rather than silently sorting differently from what SPEC asked and not saying so | Fetch `validation/issues` once per NEEDS_REVIEW row to compute a real count client-side (rejected: N+1 fetch pattern that doesn't scale and wasn't asked for anywhere else in SPEC) |
+| 2026-12-07 | Fixed `test_pipeline.py`'s pre-existing `scan.png` content-hash-dedup test-isolation gap (documented since M4/M7, re-triggered repeatedly during M9/M10/M11's many rebuild-and-rerun cycles) by embedding a random PNG `tEXt` metadata chunk per test run (via `PIL.PngImagePlugin.PngInfo`) so each run's upload has genuinely different bytes while the visible pixels — and therefore the OCR result this test actually checks — stay identical | This gap caused repeated ~4-minute false "hangs" during M11's own backend verification runs, enough real friction in one session to justify fixing it now rather than deferring again. Verified live, twice in a row, that the same test run back-to-back no longer times out | Vary only the filename per run (rejected: confirmed live that `ingest.py`'s dedup keys on file bytes via SHA-256, not filename — a different filename alone does not avoid it) |
 
 ## Known limitations
 - SPEC §6.3's "chunk over long segments beyond MAX_LLM_INPUT_TOKENS" behavior is
@@ -219,6 +224,28 @@ M11 (M1-M10 complete)
   truncates to 255 chars; it does not attempt full HTML-entity encoding or
   Unicode normalization. Sufficient to prevent the SPEC-cited concern (a
   malicious filename rendering as markup), not a general-purpose HTML sanitizer.
+- Review queue sorting (M11): `GET /documents?status=NEEDS_REVIEW` sorted by
+  `created_at DESC`, not by open-error count — `DocumentListItem` carries no
+  open-issue aggregate today. Real fix path: add an `open_issue_count` column/
+  join to `DocumentListItem`/the list query in a future milestone if this
+  becomes a real usability problem at scale.
+- The dashboard's per-document "cost" column is a placeholder dash —
+  `DocumentListItem` doesn't carry `estimated_cost_usd` (only `DocumentDetail`
+  does). Real per-document cost display lands with the M12 inspector, which
+  reads `DocumentDetail` directly.
+- No frontend test suite exists yet (no Jest/Vitest/Playwright config) —
+  `make lint`'s frontend half is `tsc --noEmit` only, kept green throughout
+  M11. UI correctness was verified by hitting the real running stack's HTTP/
+  SSE endpoints directly (curl against both the backend and the frontend's
+  own proxy) and inspecting server-rendered HTML output, since no headless-
+  browser/screenshot tool was available in this session — not a substitute
+  for an actual visual check in a real browser, which the owner should still
+  do before considering this milestone's UI final.
+- `/documents/{id}` links from the review queue and (eventually) the live
+  queue point at the M12 inspector route, which doesn't exist until M12
+  ships — these 404 until then. Acceptable within this session's single
+  continuous build sequence (M11→M12 back to back), not acceptable as a
+  shipped state on its own.
 
 ## Owner notes (plain-language "how it works", one block per milestone)
 
@@ -935,3 +962,66 @@ checking the spec's own wording against the real code, not by guessing what
 built that way, including the two places (CORS, rate limiter storage topology)
 where the honest answer is "this is good practice, not a proven-necessary fix
 for an attack this architecture is actually exposed to."
+
+### M11 — Frontend: dashboard, upload, live queue
+Everything up to this point has been a backend with no face: every feature
+through M10 was real and working, but only reachable through curl. This
+milestone gives the system its first actual screen — a dashboard with five
+KPI cards, a drag-and-drop upload area, a live table that updates itself
+while documents process, and a review queue for anything that came out
+needing a human to look at it.
+
+**A real gap in the backend had to be fixed before the dashboard's main
+feature could work at all.** SPEC calls for the live queue to be "driven by
+the batch SSE" — one stream, many documents, each row updating itself as its
+own document's events arrive. Reading the actual code that publishes those
+events found that the event payload never says *which* document it's about;
+that information only ever lived in a Redis key name the browser never sees.
+A table watching one shared stream for many documents has no way to route an
+event to the right row without that. The fix was four one-line additions, not
+a redesign — but it's worth being explicit that this was a real, previously-
+invisible bug in finished backend code, caught only because building the
+feature that actually depends on it forced a precise read of what the events
+contain, not just what they're supposed to mean.
+
+**Shadcn/ui's current shape turned out to be different from what "add shadcn"
+would mean from memory.** Running the real installer instead of hand-writing
+components revealed it now ships with named visual presets built on a
+different underlying component library than the one most familiar examples
+use — confirmed by actually running the tool and reading what it did, the
+same "verify, don't guess" lesson this project already learned once with
+backend package versions back in M1.
+
+**A recurring, already-known test problem finally got fixed instead of
+worked around again.** One integration test uploads the exact same scanned-
+image file every time it runs; the system's permanent duplicate-detection
+(which is correct, real behavior) means a second real run of that test
+always gets told "this file already exists," and the test then waits four
+full minutes for a status that will never arrive before giving up. This has
+been a known, written-down gap since M4, quietly tolerated milestone after
+milestone. It resurfaced three separate times while verifying this
+milestone's own backend fix, each time costing several real minutes of
+sitting and waiting for a timeout that taught nothing new. That was enough
+friction in one sitting to fix it properly: each test run now embeds one
+small, invisible marker in the image's own metadata, so the bytes are
+different every time while the picture — and the OCR result the test
+actually checks — stays exactly the same.
+
+**Live evidence, not just a build that compiled:**
+
+| What was tested | Result |
+|---|---|
+| The real dashboard page's server-rendered HTML | Correct structure, correct component classes, loads in well under a second |
+| `GET /api/stats` and `GET /api/documents` through the frontend's own proxy, not the backend directly | Both return real data in the exact shape the dashboard code expects |
+| A real PDF uploaded through the frontend's proxy, end to end | Returns a real document id and batch id, exactly as a browser's own upload would |
+| The per-document SSE stream for that same upload | A real event arrived carrying its own `document_id`, proving the backend fix actually works, not just compiles |
+| A reprocess call through the frontend's proxy against a real FAILED document | Returned the real `ReprocessResponse` shape the retry button expects |
+| The previously 4-minute-flaky OCR test, run twice back to back | Both runs passed in under 4 seconds each |
+
+**Honest limitation**: no headless browser or screenshot tool was available
+in this session, so the dashboard's actual visual rendering — spacing,
+responsiveness, whether the drag-and-drop area looks right — was not
+confirmed by eye. Everything that could be proven by hitting the real running
+stack's real endpoints was proven that way; the owner should still open the
+page in an actual browser before trusting the UI is visually correct, not
+just functionally wired up.

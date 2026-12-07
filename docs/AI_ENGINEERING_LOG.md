@@ -1036,3 +1036,103 @@ checks against) before wiring anything into `main.py`.
    M9/M10's build-and-verify cycles). Deleting the stale rows directly
    resolved it; no code change, since this is a known, out-of-scope
    limitation, not a new defect.
+
+## M11 — Frontend: dashboard, upload, live queue
+
+### Tools used
+Claude Code (Sonnet 5), same setup. The frontend's shadcn/ui setup used
+its real CLI (`npx shadcn@latest init`/`add`) run directly against the
+project on the host (Node 24, matching the Docker image), not hand-
+written from memory. No headless-browser or screenshot tool was
+available in this session -- UI verification relied on curl against the
+real running stack (both the backend directly and the frontend's own
+`/api/[...path]` proxy) and inspecting server-rendered HTML output.
+
+### Prompts used (paraphrased, in order)
+1. "finish all ms man go" -- the same standing instruction carried
+   forward from M7-M10, continued into M11 without a new per-milestone
+   prompt.
+2. Plan-mode continuation for M11: read the real current frontend state
+   (confirmed it was still the literal M1 placeholder), the real backend
+   schemas/endpoints the dashboard needs, and found a genuine gap in
+   `progress.py`'s SSE payload (no `document_id` field) before writing
+   the plan -- not assumed from SPEC's wording alone. Approved via
+   `ExitPlanMode`.
+
+### What the AI produced
+- `backend/app/services/progress.py`: added `"document_id"` to every
+  `hset` mapping (`init_progress`, `increment_page`, `set_stage`,
+  `finalize`) so a batch-level SSE subscriber can route each event to
+  the right table row.
+- `backend/tests/integration/test_progress.py` (new): 4 tests, including
+  one proving `set_stage` alone (no prior `init_progress`) still sets
+  `document_id` -- the exact path spreadsheet documents take.
+- `frontend/package.json`, `frontend/components.json` (new): shadcn/ui
+  initialized via its real CLI (`nova` preset -- Lucide/Geist, confirmed
+  live this is what's current, not assumed), `button`/`card`/`table`/
+  `badge`/`progress`/`dialog`/`sonner` components added. All generated
+  dependencies re-pinned to exact versions (the CLI itself writes caret
+  ranges) per CLAUDE.md's "pin every version."
+- `frontend/src/lib/constants.ts` (new): hand-mirrors
+  `backend/app/constants.py`'s `FILE_KINDS`/`DOCUMENT_STATUSES`/
+  `PIPELINE_STAGES`, plus `TERMINAL_STATUSES` (mirrors `sse.py`'s own
+  set) and client-side-hint-only upload limits.
+- `frontend/src/lib/api.ts` (new): typed fetch helpers
+  (`getStats`/`listDocuments`/`uploadDocuments`/`reprocessDocument`)
+  against the real proxy, response shapes confirmed against live curl
+  output, not guessed from the Pydantic model alone (e.g. confirmed
+  `total_llm_cost_usd` serializes as a string, not a number).
+- `frontend/src/lib/useBatchProgress.ts` (new): wraps `EventSource`
+  against the batch stream, parses the (now-fixed) payload -- confirmed
+  live that every numeric field in the Redis hash comes back as a
+  string, parsed explicitly rather than trusted as already-numeric JSON.
+- `frontend/src/components/{StatsCards,UploadDropzone,LiveQueueTable,
+  ReviewQueue}.tsx` (new), `frontend/src/app/page.tsx` (replaces the M1
+  placeholder), `frontend/src/app/layout.tsx` (adds the sonner Toaster).
+
+### What the human (owner) should verify independently
+- Open the dashboard in an actual browser and confirm it looks right --
+  this session could not take a screenshot or drive a real browser, so
+  visual correctness (spacing, responsiveness, the drag-and-drop area's
+  actual look) was never confirmed by eye, only functionally (every API
+  call and SSE event the UI depends on was proven against the real
+  stack via curl, but that doesn't prove the page renders well).
+- Decide whether the review queue's "sorted by created_at, not open
+  error count" simplification (PROGRESS.md's M11 known limitations) is
+  acceptable for the interview demo or worth a quick backend aggregate
+  before then.
+- Confirm `/documents/{id}` links (review queue, soon the live queue
+  too) correctly resolve once M12's inspector route exists -- they 404
+  today by design, since M12 hasn't been built yet in this same session.
+
+### Bugs found during this milestone (see PROGRESS.md "Decisions log" for full detail)
+1. `progress.py`'s Redis hash never included `document_id` in its own
+   fields -- only in the key name, which a batch-level SSE subscriber
+   never sees. SPEC's literal "live queue table driven by the batch
+   SSE" is structurally impossible without this. Caught by reading the
+   real source before building the dependent feature, not assumed from
+   SPEC's wording. Fixed in all four places that `hset` the hash,
+   including `set_stage`/`finalize`, since spreadsheet documents
+   (`parse_spreadsheet`) never call `init_progress` at all -- a fix
+   limited to `init_progress` alone would have left every spreadsheet
+   document's progress events unidentifiable.
+2. (Test bug, not application code) `test_security.py`'s teardown
+   fixture used `.startswith(TEST_FILENAME_PREFIX)` to clean up test
+   rows, but two of its own tests deliberately build filenames with the
+   malicious payload *before* the prefix (`<script>...m10_security_test_
+   xss.png`) -- so those two rows' never matched `.startswith()` and
+   leaked into the shared dev DB permanently, showing up in this
+   milestone's own live `/api/documents` verification. Fixed by
+   switching the teardown to `.contains()`.
+3. (Test-isolation, not application code) `test_pipeline.py`'s OCR test
+   uploads a byte-identical static fixture every run, tripping
+   `ingest.py`'s permanent content-hash dedup on any second real run --
+   the same gap documented since M4/M7, which caused three separate
+   ~4-minute false "hangs" while verifying this milestone's own backend
+   fix (each one genuinely just the test's own 240s timeout ticking
+   down, confirmed via live process/worker-log inspection each time, not
+   an actual stall). Fixed for real this time: each run now embeds a
+   random PNG `tEXt` metadata chunk (via `PIL.PngImagePlugin.PngInfo`)
+   so the uploaded bytes differ every run while the visible pixels --
+   and the OCR text this test actually checks -- stay identical.
+   Verified live, twice back to back, that the fix holds.
