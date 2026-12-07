@@ -145,3 +145,81 @@ class InvoiceDetail(BaseModel):
 
 class InvoiceListResponse(BaseModel):
     items: list[InvoiceDetail]
+
+
+class LineItemCorrection(BaseModel):
+    """Identifies an existing line item by its line_order; only fields
+    actually present in the request body are applied (exclude_unset)."""
+
+    line_order: int
+    description: str | None = None
+    quantity: Decimal | None = None
+    unit_price: Decimal | None = None
+    line_total: Decimal | None = None
+
+
+class InvoiceCorrection(BaseModel):
+    """PATCH /invoices/{id} (SPEC §8/§11): partial correction. Only
+    fields actually present in the request body are applied -- this is
+    not InvoiceDetail's full shape, deliberately narrower (no id/
+    document_id/segment_index/field_metadata, which are not user-editable)."""
+
+    invoice_number: str | None = None
+    invoice_date: date | None = None
+    supplier_name: str | None = None
+    customer_name: str | None = None
+    currency: str | None = None
+    subtotal: Decimal | None = None
+    tax: Decimal | None = None
+    total: Decimal | None = None
+    line_items: list[LineItemCorrection] | None = None
+    verify: bool = False
+
+
+class ValidationIssueOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    document_id: uuid.UUID
+    invoice_id: uuid.UUID | None
+    line_item_id: uuid.UUID | None
+    rule_code: str
+    severity: str
+    field_name: str | None
+    expected_value: str | None
+    actual_value: str | None
+    message: str
+    is_resolved: bool
+    resolved_by: str | None
+    resolved_at: datetime | None
+    resolution_note: str | None
+    created_at: datetime
+
+
+class ValidationIssueListResponse(BaseModel):
+    items: list[ValidationIssueOut]
+    total: int
+    limit: int
+    offset: int
+
+
+class ResolveIssueRequest(BaseModel):
+    resolution_note: str
+
+
+class AuditLogEntry(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    document_id: uuid.UUID
+    invoice_id: uuid.UUID | None
+    event_type: str
+    actor: str
+    old_values: dict | None
+    new_values: dict | None
+    notes: str | None
+    created_at: datetime
+
+
+class AuditLogResponse(BaseModel):
+    items: list[AuditLogEntry]
