@@ -122,3 +122,236 @@ export function reprocessDocument(
     method: "POST",
   });
 }
+
+// --- Document detail + pages (M12 inspector) ---------------------------------
+
+export interface DocumentDetail {
+  id: string;
+  batch_id: string | null;
+  filename: string;
+  mime_type: string;
+  file_kind: FileKind;
+  file_size_bytes: number;
+  file_hash_sha256: string;
+  duplicate_of: string | null;
+  status: DocumentStatus;
+  pipeline_stage: string | null;
+  extraction_tier: string | null;
+  total_pages: number;
+  processed_pages: number;
+  failed_pages: number;
+  attempt_count: number;
+  estimated_cost_usd: string;
+  processing_time_ms: number | null;
+  error_reason: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export function getDocument(documentId: string): Promise<DocumentDetail> {
+  return request<DocumentDetail>(`/api/documents/${documentId}`);
+}
+
+export interface LayoutBlock {
+  bbox: [number, number, number, number];
+  text: string;
+}
+
+export interface DocumentPageDetail {
+  page_number: number;
+  sheet_name: string | null;
+  row_start: number | null;
+  row_end: number | null;
+  extraction_tier: string | null;
+  raw_text: string | null;
+  layout_blocks: LayoutBlock[];
+  ocr_confidence: number | null;
+  deskew_angle: number | null;
+  status: string;
+  error_reason: string | null;
+}
+
+export function getDocumentPage(documentId: string, pageNumber: number): Promise<DocumentPageDetail> {
+  return request<DocumentPageDetail>(`/api/documents/${documentId}/pages/${pageNumber}`);
+}
+
+export function pageImageUrl(documentId: string, pageNumber: number): string {
+  return `/api/documents/${documentId}/pages/${pageNumber}/image`;
+}
+
+// --- Invoices + field metadata (M12 inspector) --------------------------------
+
+// PDF/image extraction methods (HEURISTIC/LLM/HYBRID/MANUAL) record a real
+// bbox/page/evidence per field. Confirmed live: `proposed` only appears
+// when status is "rejected_ungrounded" AND a value was actually proposed --
+// never present otherwise, never present at all for an absent field.
+export interface FieldMetaPdf {
+  bbox: [number, number, number, number] | null;
+  page: number | null;
+  method: "HEURISTIC" | "LLM" | "HYBRID" | "MANUAL" | null;
+  status: "ok" | "rejected_ungrounded";
+  confidence: number;
+  evidence: string | null;
+  proposed?: string;
+}
+
+// Spreadsheet extraction (M7) records which source column a field was
+// mapped from, not grounding evidence -- a structurally different shape,
+// confirmed live against a real spreadsheet invoice. No bbox, no method,
+// no confidence, no evidence per field (Decision D1 in the M12 plan).
+export interface FieldMetaSpreadsheet {
+  mapped_columns: Record<string, string>;
+  used_llm_fallback: boolean;
+}
+
+export type FieldMeta = FieldMetaPdf | FieldMetaSpreadsheet;
+
+export function isSpreadsheetFieldMeta(meta: FieldMeta): meta is FieldMetaSpreadsheet {
+  return "mapped_columns" in meta;
+}
+
+export interface LineItemDetail {
+  line_order: number;
+  description: string | null;
+  quantity: string | null;
+  unit_price: string | null;
+  line_total: string | null;
+  source_page: number | null;
+  confidence: number | null;
+  bbox: [number, number, number, number] | null;
+}
+
+export interface InvoiceDetail {
+  id: string;
+  document_id: string;
+  segment_index: number;
+  source_page_start: number;
+  source_page_end: number;
+  source_sheet: string | null;
+  invoice_number: string | null;
+  invoice_date: string | null;
+  supplier_name: string | null;
+  customer_name: string | null;
+  currency: string | null;
+  subtotal: string | null;
+  tax: string | null;
+  total: string | null;
+  extraction_method: "HEURISTIC" | "LLM" | "HYBRID" | "SPREADSHEET" | "MANUAL" | null;
+  overall_confidence: number | null;
+  field_metadata: Record<string, FieldMeta>;
+  requires_manual_review: boolean;
+  is_manually_verified: boolean;
+  line_items: LineItemDetail[];
+}
+
+export interface InvoiceListResponse {
+  items: InvoiceDetail[];
+}
+
+export function getDocumentInvoices(documentId: string): Promise<InvoiceListResponse> {
+  return request<InvoiceListResponse>(`/api/documents/${documentId}/invoices`);
+}
+
+export interface LineItemCorrection {
+  line_order: number;
+  description?: string | null;
+  quantity?: string | null;
+  unit_price?: string | null;
+  line_total?: string | null;
+}
+
+export interface InvoiceCorrection {
+  invoice_number?: string | null;
+  invoice_date?: string | null;
+  supplier_name?: string | null;
+  customer_name?: string | null;
+  currency?: string | null;
+  subtotal?: string | null;
+  tax?: string | null;
+  total?: string | null;
+  line_items?: LineItemCorrection[];
+  verify?: boolean;
+}
+
+export function correctInvoice(
+  invoiceId: string,
+  correction: InvoiceCorrection,
+): Promise<InvoiceDetail> {
+  return request<InvoiceDetail>(`/api/invoices/${invoiceId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(correction),
+  });
+}
+
+// --- Validation issues (M12 inspector) ----------------------------------------
+
+export interface ValidationIssueOut {
+  id: string;
+  document_id: string;
+  invoice_id: string | null;
+  line_item_id: string | null;
+  rule_code: string;
+  severity: "INFO" | "WARNING" | "ERROR" | "CRITICAL";
+  field_name: string | null;
+  expected_value: string | null;
+  actual_value: string | null;
+  message: string;
+  is_resolved: boolean;
+  resolved_by: string | null;
+  resolved_at: string | null;
+  resolution_note: string | null;
+  created_at: string;
+}
+
+export interface ValidationIssueListResponse {
+  items: ValidationIssueOut[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export function getValidationIssues(filters: {
+  document_id?: string;
+  invoice_id?: string;
+  is_resolved?: boolean;
+}): Promise<ValidationIssueListResponse> {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(filters)) {
+    if (value !== undefined) params.set(key, String(value));
+  }
+  const query = params.toString();
+  return request<ValidationIssueListResponse>(`/api/validation/issues${query ? `?${query}` : ""}`);
+}
+
+export function resolveValidationIssue(issueId: string, resolutionNote: string): Promise<ValidationIssueOut> {
+  return request<ValidationIssueOut>(`/api/validation/issues/${issueId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ resolution_note: resolutionNote }),
+  });
+}
+
+// --- Audit history (M12 inspector) --------------------------------------------
+
+export interface AuditLogEntry {
+  id: string;
+  document_id: string;
+  invoice_id: string | null;
+  event_type: string;
+  actor: string;
+  old_values: Record<string, unknown> | null;
+  new_values: Record<string, unknown> | null;
+  notes: string | null;
+  created_at: string;
+}
+
+export interface AuditLogResponse {
+  items: AuditLogEntry[];
+}
+
+export function getInvoiceAudit(invoiceId: string): Promise<AuditLogResponse> {
+  return request<AuditLogResponse>(`/api/invoices/${invoiceId}/audit`);
+}
