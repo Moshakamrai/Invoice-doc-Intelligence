@@ -5,12 +5,14 @@ process_document/extract_page_batch for real).
 
 import asyncio
 import io
+import uuid
 from pathlib import Path
 
 import pymupdf
 import pytest
 from httpx import ASGITransport, AsyncClient
 from PIL import Image, ImageDraw
+from PIL.PngImagePlugin import PngInfo
 
 from app.main import app
 
@@ -67,6 +69,21 @@ async def client():
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test", timeout=30.0) as c:
         yield c
+    # ingest.py's content-hash dedup is permanent -- scan.png's byte-identical
+    # content means a second real run (or an interrupted prior run leaving a
+    # DUPLICATE row behind) makes every later upload of this same fixture
+    # come back DUPLICATE, never a terminal status _wait_for_terminal_status
+    # recognizes, so it spins for the full 240s timeout. Same fix
+    # test_validation.py/test_spreadsheet_pipeline.py/test_cross_verify_api.py
+    # already needed: clean up this module's own rows after every test.
+    from sqlalchemy import delete
+
+    from app.database import AsyncSessionLocal
+    from app.models import Document
+
+    async with AsyncSessionLocal() as session:
+        await session.execute(delete(Document).where(Document.filename.startswith("scan-")))
+        await session.commit()
 
 
 async def _upload(client: AsyncClient, filename: str, content: bytes, mime: str) -> str:
@@ -121,10 +138,27 @@ async def test_100_page_digital_pdf_all_pages_done(client):
         assert page["extraction_tier"] == "DIGITAL"
 
 
+def _make_unique_png_variant(png_bytes: bytes) -> bytes:
+    """ingest.py's content-hash dedup is permanent and keyed on raw file
+    bytes, not filename -- a different filename alone doesn't avoid it.
+    Embeds a random PNG tEXt metadata chunk (a standard, OCR-invisible
+    field; PIL's own text-chunk support, not a hand-rolled format hack)
+    so each test run uploads genuinely different bytes while the visible
+    image -- and therefore the OCR result this test actually checks --
+    is pixel-identical to the real fixture."""
+    image = Image.open(io.BytesIO(png_bytes))
+    info = PngInfo()
+    info.add_text("test-run-nonce", uuid.uuid4().hex)
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG", pnginfo=info)
+    return buffer.getvalue()
+
+
 async def test_ocr_finds_invoice_number_on_scanned_image(client):
     """Playbook's own M4 proof: 'OCR finds the invoice number on a scan'."""
     png_bytes = SAMPLE_SCANNED_INVOICE.read_bytes()
-    document_id = await _upload(client, "scan.png", png_bytes, "image/png")
+    unique_png_bytes = _make_unique_png_variant(png_bytes)
+    document_id = await _upload(client, f"scan-{uuid.uuid4().hex[:8]}.png", unique_png_bytes, "image/png")
 
     detail = await _wait_for_terminal_status(client, document_id)
     # See test_100_page_digital_pdf_all_pages_done's comment: M5's field

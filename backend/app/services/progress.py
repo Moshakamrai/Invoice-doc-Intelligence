@@ -46,6 +46,7 @@ def init_progress(document_id: str, total_pages: int, batch_id: str | None = Non
     client.hset(
         key,
         mapping={
+            "document_id": document_id,
             "status": "PROCESSING",
             "stage": "PAGE_EXTRACTION",
             "processed_pages": 0,
@@ -73,6 +74,7 @@ def increment_page(document_id: str, *, failed: bool, batch_id: str | None = Non
     client.hset(
         key,
         mapping={
+            "document_id": document_id,
             "pct": pct,
             "message": f"Processed {processed}/{total} pages",
             "updated_at": datetime.now(UTC).isoformat(),
@@ -84,9 +86,12 @@ def increment_page(document_id: str, *, failed: bool, batch_id: str | None = Non
 def set_stage(
     document_id: str, stage: str, *, message: str | None = None, batch_id: str | None = None
 ) -> None:
+    # Spreadsheet documents (parse_spreadsheet) never call init_progress --
+    # this can be the very first hset for a given document_id, so
+    # document_id must be set here too, not only in init_progress.
     client = _get_redis()
     key = _progress_key(document_id)
-    mapping = {"stage": stage, "updated_at": datetime.now(UTC).isoformat()}
+    mapping = {"document_id": document_id, "stage": stage, "updated_at": datetime.now(UTC).isoformat()}
     if message:
         mapping["message"] = message
     client.hset(key, mapping=mapping)
@@ -99,6 +104,7 @@ def finalize(
     client = _get_redis()
     key = _progress_key(document_id)
     mapping = {
+        "document_id": document_id,
         "status": status,
         "stage": "DONE",
         "pct": 100,

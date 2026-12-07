@@ -34,7 +34,12 @@ async def client():
     from app.models import Document
 
     async with AsyncSessionLocal() as session:
-        await session.execute(delete(Document).where(Document.filename.startswith(TEST_FILENAME_PREFIX)))
+        # .contains(), not .startswith(): the malicious-filename tests
+        # deliberately put the payload (e.g. "<script>...") before
+        # TEST_FILENAME_PREFIX in the raw stored filename, so startswith
+        # would never match those two rows and they'd leak into every
+        # later test run's /api/documents results permanently.
+        await session.execute(delete(Document).where(Document.filename.contains(TEST_FILENAME_PREFIX)))
         await session.commit()
 
 
