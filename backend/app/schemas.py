@@ -82,6 +82,9 @@ class DocumentPageDetail(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     page_number: int
+    sheet_name: str | None
+    row_start: int | None
+    row_end: int | None
     extraction_tier: str | None
     raw_text: str | None
     layout_blocks: list[dict]
@@ -116,6 +119,7 @@ class InvoiceDetail(BaseModel):
     segment_index: int
     source_page_start: int
     source_page_end: int
+    source_sheet: str | None
     invoice_number: str | None
     invoice_date: date | None
     supplier_name: str | None

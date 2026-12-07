@@ -12,8 +12,8 @@ import openai
 from app.config import Settings
 from app.services.extraction.heuristic import HeuristicResult
 from app.services.extraction.llm import (
-    _build_header_mapping_prompt_input,
     _CHARS_PER_TOKEN_ESTIMATE,
+    _build_header_mapping_prompt_input,
     extract_with_llm,
     map_headers_with_llm,
 )
