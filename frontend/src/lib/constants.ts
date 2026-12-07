@@ -76,3 +76,22 @@ export const ACCEPTED_EXTENSIONS = [
   ".xls",
   ".csv",
 ];
+
+// Mirrors backend/app/services/search_svc.py's SEARCH_MODES tuple exactly.
+export const SEARCH_MODES = ["hybrid", "keyword", "semantic"] as const;
+export type SearchMode = (typeof SEARCH_MODES)[number];
+
+// Shared severity-badge convention -- originally local to M12's
+// ValidationBadgeList, promoted here so M13's cross-verify discrepancy
+// table (same INFO/WARNING/ERROR/CRITICAL severities) renders identically
+// rather than duplicating the mapping.
+export type Severity = "INFO" | "WARNING" | "ERROR" | "CRITICAL";
+export const SEVERITY_BADGE_VARIANT: Record<
+  Severity,
+  "default" | "secondary" | "destructive" | "outline"
+> = {
+  INFO: "secondary",
+  WARNING: "outline",
+  ERROR: "destructive",
+  CRITICAL: "destructive",
+};

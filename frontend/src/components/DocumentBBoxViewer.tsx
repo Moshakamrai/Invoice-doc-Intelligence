@@ -17,6 +17,9 @@ interface DocumentBBoxViewerProps {
   invoice: InvoiceDetail | null;
   focusedFieldName: string | null;
   onFocusField: (fieldName: string | null) => void;
+  // M13: lets a link from /search or /cross-verify open the viewer
+  // directly on a specific page instead of always page 1.
+  initialPage?: number;
 }
 
 const SPREADSHEET_KINDS = new Set(["XLSX", "XLS", "CSV"]);
@@ -136,10 +139,11 @@ export function DocumentBBoxViewer({
   invoice,
   focusedFieldName,
   onFocusField,
+  initialPage,
 }: DocumentBBoxViewerProps) {
   const isSpreadsheet = SPREADSHEET_KINDS.has(fileKind);
   const [pages, setPages] = useState<Record<number, DocumentPageDetail>>({});
-  const [activePage, setActivePage] = useState(1);
+  const [activePage, setActivePage] = useState(initialPage ?? 1);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {

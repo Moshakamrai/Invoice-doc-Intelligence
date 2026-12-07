@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { useParams } from "next/navigation";
+import { useParams, useSearchParams } from "next/navigation";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { DocumentBBoxViewer } from "@/components/DocumentBBoxViewer";
 import { InvoiceEditorForm } from "@/components/InvoiceEditorForm";
@@ -13,6 +13,12 @@ import { getDocument, getDocumentInvoices, type DocumentDetail, type InvoiceDeta
 export default function DocumentInspectorPage() {
   const params = useParams<{ id: string }>();
   const documentId = params.id;
+  const searchParams = useSearchParams();
+  // M13 D2: a link from /search or /cross-verify can open this page on a
+  // specific page via ?page=N -- falls back to the viewer's own default
+  // (page 1) when absent or not a valid positive integer.
+  const pageParam = Number(searchParams.get("page"));
+  const initialPage = Number.isInteger(pageParam) && pageParam > 0 ? pageParam : undefined;
 
   const [documentDetail, setDocument] = useState<DocumentDetail | null>(null);
   const [invoices, setInvoices] = useState<InvoiceDetail[] | null>(null);
@@ -88,6 +94,7 @@ export default function DocumentInspectorPage() {
               invoice={activeInvoice}
               focusedFieldName={focusedFieldName}
               onFocusField={setFocusedFieldName}
+              initialPage={initialPage}
             />
           </section>
 

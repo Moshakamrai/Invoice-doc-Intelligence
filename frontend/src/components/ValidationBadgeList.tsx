@@ -3,16 +3,7 @@
 import { useEffect, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { getValidationIssues, type ValidationIssueOut } from "@/lib/api";
-
-const SEVERITY_VARIANT: Record<
-  ValidationIssueOut["severity"],
-  "default" | "secondary" | "destructive" | "outline"
-> = {
-  INFO: "secondary",
-  WARNING: "outline",
-  ERROR: "destructive",
-  CRITICAL: "destructive",
-};
+import { SEVERITY_BADGE_VARIANT } from "@/lib/constants";
 
 interface ValidationBadgeListProps {
   documentId: string;
@@ -71,7 +62,7 @@ export function ValidationBadgeList({
             }`}
             onClick={clickable ? () => onFocusField(issue.field_name) : undefined}
           >
-            <Badge variant={SEVERITY_VARIANT[issue.severity]}>{issue.severity}</Badge>
+            <Badge variant={SEVERITY_BADGE_VARIANT[issue.severity]}>{issue.severity}</Badge>
             <div className="flex flex-col">
               <span className="text-xs text-muted-foreground">{issue.rule_code}</span>
               <span>{issue.message}</span>

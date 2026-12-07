@@ -355,3 +355,116 @@ export interface AuditLogResponse {
 export function getInvoiceAudit(invoiceId: string): Promise<AuditLogResponse> {
   return request<AuditLogResponse>(`/api/invoices/${invoiceId}/audit`);
 }
+
+// --- Cross-verify (M13) --------------------------------------------------------
+
+export interface CrossVerifyRequest {
+  source_document_id: string;
+  target_document_id: string;
+  date_tolerance_days?: number;
+  total_tolerance?: string;
+}
+
+export interface DiscrepancyOut {
+  invoice_number: string | null;
+  type: "VALUE_MISMATCH" | "MISSING_IN_TARGET" | "MISSING_IN_SOURCE" | "MATCHED_BY_FUZZY_KEY";
+  field: string | null;
+  line_order: number | null;
+  source_value: string | null;
+  target_value: string | null;
+  diff: string | null;
+  severity: "INFO" | "WARNING" | "ERROR" | "CRITICAL";
+}
+
+export interface CrossVerifyDetail {
+  id: string;
+  source_document_id: string;
+  target_document_id: string;
+  match_status: "MATCHED" | "PARTIAL" | "MISMATCH" | "NO_MATCH";
+  matched_count: number;
+  discrepancy_count: number;
+  parameters: Record<string, unknown>;
+  discrepancy_summary: DiscrepancyOut[];
+  created_at: string;
+}
+
+export function runCrossVerify(crossVerifyRequest: CrossVerifyRequest): Promise<CrossVerifyDetail> {
+  return request<CrossVerifyDetail>("/api/cross-verify", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(crossVerifyRequest),
+  });
+}
+
+export interface CrossVerifyListResponse {
+  items: CrossVerifyDetail[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export function listCrossVerifyRuns(filters: {
+  document_id?: string;
+  limit?: number;
+  offset?: number;
+} = {}): Promise<CrossVerifyListResponse> {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(filters)) {
+    if (value !== undefined) params.set(key, String(value));
+  }
+  const query = params.toString();
+  return request<CrossVerifyListResponse>(`/api/cross-verify${query ? `?${query}` : ""}`);
+}
+
+export function getCrossVerifyRun(runId: string): Promise<CrossVerifyDetail> {
+  return request<CrossVerifyDetail>(`/api/cross-verify/${runId}`);
+}
+
+// --- Search (M13) ---------------------------------------------------------------
+
+export interface SearchResultOut {
+  document_id: string;
+  filename: string;
+  file_kind: FileKind;
+  page_number: number;
+  invoice_id: string | null;
+  invoice_number: string | null;
+  supplier_name: string | null;
+  total: string | null;
+  score: number;
+  ranks: Record<string, number>;
+  snippet: string | null;
+}
+
+export interface SearchResponse {
+  items: SearchResultOut[];
+}
+
+export interface SearchFilters {
+  supplier?: string;
+  date_from?: string;
+  date_to?: string;
+  min_total?: string;
+  max_total?: string;
+  status?: DocumentStatus;
+  requires_manual_review?: boolean;
+  file_kind?: FileKind;
+}
+
+export function search(
+  query: string,
+  mode: "hybrid" | "keyword" | "semantic",
+  filters: SearchFilters = {},
+  pagination: { limit?: number; offset?: number } = {},
+): Promise<SearchResponse> {
+  const params = new URLSearchParams();
+  params.set("q", query);
+  params.set("mode", mode);
+  for (const [key, value] of Object.entries(filters)) {
+    if (value !== undefined) params.set(key, String(value));
+  }
+  for (const [key, value] of Object.entries(pagination)) {
+    if (value !== undefined) params.set(key, String(value));
+  }
+  return request<SearchResponse>(`/api/search?${params.toString()}`);
+}
