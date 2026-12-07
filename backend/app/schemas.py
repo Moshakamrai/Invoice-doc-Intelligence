@@ -70,6 +70,13 @@ class DocumentDetail(BaseModel):
     updated_at: datetime
 
 
+class ReprocessResponse(BaseModel):
+    document_id: uuid.UUID
+    mode: str  # "default" or "full"
+    attempt_count: int
+    message: str | None = None
+
+
 class ApiError(BaseModel):
     """Error envelope shape per CLAUDE.md conventions."""
 

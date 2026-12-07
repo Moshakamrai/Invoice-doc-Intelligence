@@ -14,19 +14,20 @@ from sse_starlette.sse import EventSourceResponse
 from app.api.deps import require_api_key
 from app.config import Settings, get_settings
 from app.database import AsyncSessionLocal, get_async_session
-from app.models import Document, DocumentPage
+from app.models import Document, DocumentPage, ProcessingAuditLog
 from app.schemas import (
     DocumentDetail,
     DocumentListItem,
     DocumentListResponse,
     DocumentPageDetail,
     DocumentUploadResult,
+    ReprocessResponse,
     UploadBatchResponse,
 )
 from app.services.ingest import ingest_document
 from app.services.progress import get_snapshot
 from app.services.sse import document_progress_events
-from app.workers.tasks import process_document
+from app.workers.tasks import process_document, reprocess_failed_pages, wipe_derived_data
 
 router = APIRouter(prefix="/api/documents", tags=["documents"], dependencies=[Depends(require_api_key)])
 
@@ -148,6 +149,64 @@ async def delete_document(document_id: uuid.UUID, session: AsyncSession = Depend
             Path(storage_path).unlink(missing_ok=True)
 
     await session.commit()
+
+
+@router.post("/{document_id}/reprocess", response_model=ReprocessResponse, status_code=202)
+async def reprocess_document(
+    document_id: uuid.UUID, full: bool = False, session: AsyncSession = Depends(get_async_session)
+):
+    """SPEC §13: default re-runs only FAILED pages + downstream stages;
+    full=true wipes all derived rows and restarts from scratch, exactly
+    as if newly uploaded."""
+    document = await session.get(Document, document_id)
+    if document is None:
+        raise _not_found(document_id)
+
+    if document.status == "PROCESSING":
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "ALREADY_PROCESSING",
+                "message": "Document is already being processed; wait for it to finish before reprocessing.",
+                "details": {"document_id": str(document_id)},
+            },
+        )
+
+    document.attempt_count += 1
+    session.add(
+        ProcessingAuditLog(
+            document_id=document.id,
+            event_type="REPROCESS_REQUESTED",
+            actor="API",
+            notes=f"mode={'full' if full else 'default'}",
+        )
+    )
+
+    if full:
+        wipe_derived_data(session, document)
+        await session.commit()
+        # Commit before dispatch: the worker reads via a separate sync
+        # connection and must not see this row before Postgres does
+        # (same ordering bug class M4 fixed for the initial upload path).
+        process_document.delay(str(document_id))
+        return ReprocessResponse(document_id=document_id, mode="full", attempt_count=document.attempt_count)
+
+    failed_count_stmt = select(func.count()).select_from(DocumentPage).where(
+        DocumentPage.document_id == document_id, DocumentPage.status == "FAILED"
+    )
+    failed_count = (await session.execute(failed_count_stmt)).scalar_one()
+    await session.commit()
+
+    if failed_count == 0:
+        return ReprocessResponse(
+            document_id=document_id,
+            mode="default",
+            attempt_count=document.attempt_count,
+            message="No failed pages to reprocess.",
+        )
+
+    reprocess_failed_pages.delay(str(document_id))
+    return ReprocessResponse(document_id=document_id, mode="default", attempt_count=document.attempt_count)
 
 
 async def _get_document_or_404(document_id: uuid.UUID, session: AsyncSession) -> Document:

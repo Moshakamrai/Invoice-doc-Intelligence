@@ -17,7 +17,7 @@ import pymupdf
 import structlog
 from celery import chord
 from PIL import Image
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.config import get_settings
@@ -688,6 +688,198 @@ def process_document(document_id: str) -> None:
         num_batches=num_batches,
         chord_id=getattr(chord_result, "id", None),
     )
+
+
+def wipe_derived_data(session, document: Document) -> None:
+    """full=true reprocess: deletes every row this document's own
+    pipeline produced (document_pages, extracted_invoices -- cascading
+    to invoice_line_items/validation_issues via the DB's own ON DELETE
+    CASCADE FKs, no manual child-table deletes needed, mirroring
+    DELETE /documents/{id}'s existing reliance on cascade), resets
+    counters, and leaves the row ready for process_document to treat
+    exactly like a fresh upload. Does not touch total_pages/file_kind/
+    storage_path -- the underlying file never changed."""
+    session.execute(delete(DocumentPage).where(DocumentPage.document_id == document.id))
+    session.execute(delete(ExtractedInvoice).where(ExtractedInvoice.document_id == document.id))
+    document.processed_pages = 0
+    document.failed_pages = 0
+    document.llm_input_tokens = 0
+    document.llm_output_tokens = 0
+    document.estimated_cost_usd = Decimal("0")
+    document.pipeline_stage = None
+    document.extraction_tier = None
+    document.status = "QUEUED"
+    document.error_reason = None
+    document.started_at = None
+    document.completed_at = None
+
+
+def _contiguous_ranges(page_numbers: list[int]) -> list[tuple[int, int]]:
+    """extract_page_batch takes a [start, end] range, not an arbitrary
+    page list -- groups a sorted list of failed page numbers into the
+    fewest contiguous runs so a reprocess dispatches one batch per run,
+    not one per page."""
+    if not page_numbers:
+        return []
+    ranges = []
+    start = prev = page_numbers[0]
+    for page_number in page_numbers[1:]:
+        if page_number == prev + 1:
+            prev = page_number
+            continue
+        ranges.append((start, prev))
+        start = prev = page_number
+    ranges.append((start, prev))
+    return ranges
+
+
+@celery_app.task(name="reprocess_failed_pages")
+def reprocess_failed_pages(document_id: str) -> None:
+    """Default-mode reprocess (SPEC §13): re-runs only FAILED
+    document_pages + downstream stages, not the whole document.
+    page-range-aware and segment-aware rather than "re-run
+    process_document from scratch but skip DONE pages" -- process_document
+    unconditionally rebuilds batch ranges from [1, total_pages], which
+    would both re-process already-DONE pages for free (wasteful on a
+    1,000-page bundle where 3 pages failed) and risk re-incrementing LLM
+    cost counters a second time (M6's own flagged risk, see PROGRESS.md).
+    """
+    with SyncSessionLocal() as session:
+        document = session.get(Document, uuid.UUID(document_id))
+        if document is None:
+            return
+
+        failed_pages = session.scalars(
+            select(DocumentPage.page_number)
+            .where(DocumentPage.document_id == document.id, DocumentPage.status == "FAILED")
+            .order_by(DocumentPage.page_number)
+        ).all()
+
+        if not failed_pages:
+            # Nothing to do -- an idempotent no-op, not an error.
+            return
+
+        document.status = "PROCESSING"
+        session.commit()
+        batch_id = str(document.batch_id) if document.batch_id else None
+
+    ranges = _contiguous_ranges(list(failed_pages))
+    batch_tasks = [extract_page_batch.s(document_id, start, end) for start, end in ranges]
+
+    progress.set_stage(document_id, "PAGE_EXTRACTION", message="Reprocessing failed pages", batch_id=batch_id)
+    chord(batch_tasks)(after_reprocess_pages.s(document_id, [list(r) for r in ranges]))
+
+
+@celery_app.task(name="after_reprocess_pages")
+def after_reprocess_pages(
+    _batch_results: list[dict], document_id: str, repaired_ranges: list[list[int]]
+) -> None:
+    """Chord callback: identifies which existing invoice segments overlap
+    the just-repaired page ranges and re-dispatches extract_invoice for
+    exactly those segments -- not a full re-segmentation. If a repaired
+    page isn't covered by any existing segment at all (e.g. the original
+    run bailed out before segmentation ever ran because >50% of pages
+    failed), falls back to re-running the full after_pages
+    segmentation+extraction chain, a documented limitation of default
+    mode rather than silently patching a state that was never segmented."""
+    with SyncSessionLocal() as session:
+        document = session.get(Document, uuid.UUID(document_id))
+        if document is None:
+            return
+        batch_id = str(document.batch_id) if document.batch_id else None
+
+        total_done = session.scalar(
+            select(func.count())
+            .select_from(DocumentPage)
+            .where(DocumentPage.document_id == document.id, DocumentPage.status.in_(["DONE", "FAILED"]))
+        )
+        total_failed = session.scalar(
+            select(func.count())
+            .select_from(DocumentPage)
+            .where(DocumentPage.document_id == document.id, DocumentPage.status == "FAILED")
+        )
+        document.processed_pages = total_done
+        document.failed_pages = total_failed
+
+        existing_segments = session.scalars(
+            select(ExtractedInvoice).where(ExtractedInvoice.document_id == document.id)
+        ).all()
+
+        affected_segments = []
+        covered_pages: set[int] = set()
+        for start, end in repaired_ranges:
+            for seg in existing_segments:
+                if seg.source_page_start <= end and seg.source_page_end >= start:
+                    affected_segments.append(seg)
+                    covered_pages.update(range(seg.source_page_start, seg.source_page_end + 1))
+            covered_pages.update(range(start, end + 1))
+
+        any_uncovered = any(
+            page not in covered_pages
+            for start, end in repaired_ranges
+            for page in range(start, end + 1)
+        )
+        session.commit()
+
+    if any_uncovered or not existing_segments:
+        # The original run never finished segmenting this document (e.g.
+        # it bailed out on >50% page failure) -- re-run the standard
+        # post-page-extraction chain instead of patching a partial state.
+        after_pages([], document_id)
+        return
+
+    segment_tasks = [
+        extract_invoice.s(document_id, seg.source_page_start, seg.source_page_end)
+        for seg in {seg.id: seg for seg in affected_segments}.values()
+    ]
+    if not segment_tasks:
+        _finalize_no_invoices(document_id, batch_id)
+        return
+
+    progress.set_stage(
+        document_id, "FIELD_EXTRACTION", message="Re-extracting affected invoices", batch_id=batch_id
+    )
+    chord(segment_tasks)(after_reprocess_fields.s(document_id))
+
+
+@celery_app.task(name="after_reprocess_fields")
+def after_reprocess_fields(_segment_results: list[dict], document_id: str) -> None:
+    """Chord callback after the reprocess extract_invoice fan-out --
+    reuses after_fields's exact final-status decision via the shared
+    _finalize_document_status helper."""
+    with SyncSessionLocal() as session:
+        document = session.get(Document, uuid.UUID(document_id))
+        if document is None:
+            return
+
+        total = document.total_pages or 1
+        failed = document.failed_pages or 0
+        failure_ratio = failed / total
+
+        any_needs_review = (
+            session.scalar(
+                select(func.count())
+                .select_from(ExtractedInvoice)
+                .where(ExtractedInvoice.document_id == document.id, ExtractedInvoice.requires_manual_review)
+            )
+            > 0
+        )
+
+        final_status = _finalize_document_status(
+            session, document, failure_ratio=failure_ratio, any_needs_review=any_needs_review
+        )
+        document.status = final_status
+        document.pipeline_stage = "DONE"
+        session.add(
+            ProcessingAuditLog(
+                document_id=document.id,
+                event_type="STAGE_COMPLETED",
+                notes=f"Reprocess finished: {failed} pages failed, any_needs_review={any_needs_review}.",
+            )
+        )
+        session.commit()
+
+        progress.finalize(document_id, final_status, batch_id=str(document.batch_id))
 
 
 def _cell_to_json(value) -> object:
