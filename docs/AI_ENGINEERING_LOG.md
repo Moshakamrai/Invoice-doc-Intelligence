@@ -1136,3 +1136,89 @@ real running stack (both the backend directly and the frontend's own
    so the uploaded bytes differ every run while the visible pixels --
    and the OCR text this test actually checks -- stay identical.
    Verified live, twice back to back, that the fix holds.
+
+## M12 — Frontend: document inspector
+
+### Tools used
+Claude Code (Sonnet 5), same setup. No headless-browser/screenshot tool
+available this session (same as M11) -- verification relied on curl
+against the real running stack (both the backend directly and the
+frontend's own proxy) and reading live API responses field-for-field
+before writing the TypeScript types that consume them.
+
+### Prompts used (paraphrased, in order)
+1. "finish all ms man go" -- the same standing instruction carried
+   forward from M7-M11, continued into M12.
+2. A mid-session detour: the user noticed C: drive space had dropped to
+   ~3.7GB free and asked to investigate. Found Docker's build cache had
+   grown to 8GB (5.9GB reclaimable) from the day's many rebuild cycles;
+   pruned it. The underlying 12GB WSL2 VHDX file itself doesn't shrink
+   automatically when content inside it is deleted -- compacting it
+   requires `diskpart` with admin elevation, which this session's shell
+   doesn't have. Handed the exact `diskpart` script and steps to the
+   user to run themselves; proceeded with M12 once instructed to
+   continue, without waiting on that step.
+3. Plan-mode continuation for M12: read the real backend schemas/
+   endpoints live (not from the Pydantic source alone) and found that
+   spreadsheet-sourced invoices' `field_metadata` has a completely
+   different shape from PDF/image invoices' -- no bbox, no confidence,
+   no evidence -- before writing the plan. Approved via `ExitPlanMode`.
+
+### What the AI produced
+- `frontend/src/lib/api.ts` (extended): `DocumentDetail`,
+  `DocumentPageDetail`, `LayoutBlock`, `InvoiceDetail`, `LineItemDetail`,
+  `FieldMetaPdf`/`FieldMetaSpreadsheet` (a type-guarded union, since no
+  discriminant field exists server-side -- `isSpreadsheetFieldMeta`
+  checks for the `mapped_columns` key), `ValidationIssueOut`,
+  `AuditLogEntry` types + `getDocument`/`getDocumentPage`/
+  `getDocumentInvoices`/`correctInvoice`/`getValidationIssues`/
+  `resolveValidationIssue`/`getInvoiceAudit` fetch helpers.
+- shadcn/ui components added via its real CLI: `tooltip`, `tabs`,
+  `input`, `textarea`, `checkbox`, `select`, `label` -- all built on the
+  already-installed `@base-ui/react`, no new dependencies needed.
+  `layout.tsx` wrapped in `TooltipProvider` per the CLI's own printed
+  instructions after adding the tooltip component.
+- `frontend/src/components/DocumentBBoxViewer.tsx` (new): page image +
+  SVG bbox overlay for PDF/image documents (clicking a box does a
+  reverse lookup against the active invoice's own `field_metadata` to
+  find which field, if any, that position belongs to); a plain table
+  from `raw_text` for spreadsheet documents, since
+  `document_pages.layout_blocks` is always empty for that extraction
+  path -- confirmed live, not assumed.
+- `frontend/src/components/InvoiceEditorForm.tsx` (new): segment
+  selector for bundles, confidence badge/method tag/evidence tooltip
+  per PDF/image field, dashed suggestion chip with Accept/Dismiss for
+  `rejected_ungrounded` fields with a `proposed` value, a simpler
+  read-only-style field list for spreadsheet fields, editable header
+  fields, a "mark as verified" checkbox, Save -> PATCH -> triggers a
+  parent refresh.
+- `frontend/src/components/ValidationBadgeList.tsx`,
+  `AuditHistoryTab.tsx` (new), `frontend/src/app/documents/[id]/page.tsx`
+  (new route): composes the above, holds the shared `focusedFieldName`
+  state three sibling components react to.
+
+### What the human (owner) should verify independently
+- Open the inspector in a real browser and click things -- this session
+  could not take a screenshot or drive a real browser, so the actual
+  visual/interaction result (do boxes align with the image, does
+  clicking one really highlight the right field) was never confirmed by
+  eye, only through the data each piece depends on.
+- Decide whether the spreadsheet-invoice simplified UI (no confidence/
+  evidence, Decision D1 in the M12 plan) needs a more visually-distinct
+  treatment so a reviewer doesn't mistake "no badge shown" for "this
+  field is broken" rather than "this extraction method has no per-field
+  grounding data to show."
+- Run `diskpart /s <script>` in an elevated shell if the WSL2 VHDX's
+  12GB-on-disk size (vs. ~2.1GB of actual Docker content after pruning)
+  is still a concern -- this session could not self-elevate to do it.
+
+### Bugs found during this milestone
+None in application code this milestone -- confirmed every endpoint/
+shape the inspector needs already existed and worked correctly from
+M3-M10's work. Two TypeScript-only issues were caught and fixed before
+commit, not shipped: `TooltipTrigger` doesn't support an `asChild` prop
+the way Radix-based components do (Base UI always renders its own
+`<button>`; fixed by passing `className` directly instead of wrapping
+with `asChild`), and a narrowed `invoice` variable wasn't tracked as
+non-null across nested function declarations below its own guard clause
+(fixed by re-binding to a new `const` right after the guard).

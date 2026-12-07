@@ -3,7 +3,7 @@
 Claude Code updates this file at the end of every milestone. The owner reads it before each session.
 
 ## Current milestone
-M12 (M1-M11 complete)
+M13 (M1-M12 complete)
 
 ## Milestones
 - [x] M1 Skeleton: compose, config, models, Alembic 0001, health/ready, Celery queues, Next.js shell + proxy, Makefile
@@ -17,7 +17,7 @@ M12 (M1-M11 complete)
 - [x] M9 Search + embeddings + cross-verify + export + stats (§9, §10)
 - [x] M10 Security pass (§14)
 - [x] M11 Frontend: dashboard, upload, live queue
-- [ ] M12 Frontend: inspector
+- [x] M12 Frontend: inspector
 - [ ] M13 Frontend: cross-verify + search
 - [ ] M14 Demo seed + CI + README draft (§16, §18)
 - [ ] M15 Full benchmark incl. 1,000-page bundle + evaluation report (§17)
@@ -92,6 +92,10 @@ M12 (M1-M11 complete)
 | 2026-12-07 | The dashboard's live queue merges one initial `GET /documents` list fetch with live updates from the batch SSE stream, rather than re-polling the list endpoint while an upload is in progress | SPEC §12 is explicit that SSE is the primary mechanism and polling is the documented fallback only — re-polling on an interval while a live SSE connection is already open would contradict that and add needless load for no benefit | Poll `GET /documents` on an interval instead of opening an SSE connection (rejected: contradicts SPEC's specific wording and reintroduces the polling-delay problem SSE exists to avoid) |
 | 2026-12-07 | The review queue (`status=NEEDS_REVIEW`) is sorted by `created_at DESC` (the list endpoint's own default), not by open-error count | `DocumentListItem` carries no open-issue aggregate today — SPEC's "sorted by open errors" would need either a new backend join/count on that schema or N+1 per-row `validation/issues` fetches from the frontend, both out of scope for a frontend milestone. Documented explicitly rather than silently sorting differently from what SPEC asked and not saying so | Fetch `validation/issues` once per NEEDS_REVIEW row to compute a real count client-side (rejected: N+1 fetch pattern that doesn't scale and wasn't asked for anywhere else in SPEC) |
 | 2026-12-07 | Fixed `test_pipeline.py`'s pre-existing `scan.png` content-hash-dedup test-isolation gap (documented since M4/M7, re-triggered repeatedly during M9/M10/M11's many rebuild-and-rerun cycles) by embedding a random PNG `tEXt` metadata chunk per test run (via `PIL.PngImagePlugin.PngInfo`) so each run's upload has genuinely different bytes while the visible pixels — and therefore the OCR result this test actually checks — stay identical | This gap caused repeated ~4-minute false "hangs" during M11's own backend verification runs, enough real friction in one session to justify fixing it now rather than deferring again. Verified live, twice in a row, that the same test run back-to-back no longer times out | Vary only the filename per run (rejected: confirmed live that `ingest.py`'s dedup keys on file bytes via SHA-256, not filename — a different filename alone does not avoid it) |
+| 2026-12-08 | `InvoiceEditorForm` renders a completely different UI for spreadsheet-sourced invoices (plain field list, "mapped from column: X" caption) than for PDF/image invoices (confidence badge, method tag, evidence tooltip, dashed suggestion chip) | Verified live against a real spreadsheet invoice: `field_metadata`'s own shape is structurally different per extraction method — `{mapped_columns, used_llm_fallback}` for SPREADSHEET vs. `{bbox, page, method, status, confidence, evidence}` for HEURISTIC/LLM/HYBRID. There is no bbox/confidence/evidence data to show for a spreadsheet field; faking a badge from `overall_confidence` would misrepresent a column-mapping match as the same kind of evidence as a located bbox, violating "never invent values" at the UI layer | Show the same confidence-badge UI for both, defaulting to `overall_confidence` for spreadsheet fields (rejected: conflates two genuinely different kinds of evidence, and "the column matched a known header" is not the same claim as "this exact text was found at this exact location") |
+| 2026-12-08 | `DocumentBBoxViewer` renders spreadsheet documents as a plain table from `raw_text` with no cell-level highlighting, instead of SPEC's literal "table with highlighted cells" | Verified live: `document_pages.layout_blocks` is always `[]` for spreadsheet-sourced pages — there is no per-cell bbox anywhere in the data to highlight against. A real fix would require `services/spreadsheet.py` to start recording a cell reference per mapped field, which is backend scope beyond a frontend milestone | Fabricate approximate cell positions from column/row indices (rejected: would be a guessed, not grounded, position — the exact kind of invented-value risk CLAUDE.md's top priority warns against) |
+| 2026-12-08 | Click-to-focus wiring (viewer box, form field, issue row, all mutually clickable) uses one shared `focusedFieldName` string in the page component, passed down to three sibling components, rather than a pub/sub event bus or a state-management library | Three sibling components reacting to one shared piece of state is the simplest correct design for this scope — each child independently decides how "this is the focused field" renders (highlight a box, highlight an input, highlight a list row) by comparing against the same value, no new dependency needed | Add a small event-bus library or React Context with a reducer (rejected: over-engineered for three siblings and one string of shared state) |
+| 2026-12-08 | A reverse lookup (bbox string -> field name) is built client-side from the active invoice's own `field_metadata`, not derived from `layout_blocks` | `layout_blocks` (word-level OCR/digital-text boxes) has no field association at all — it's purely "this text, at this position," independent of which invoice field (if any) that position happens to also be the recorded evidence for. The only way to know "clicking this box should focus the invoice_number field" is to compare the clicked box's coordinates against every field's own recorded `bbox` in `field_metadata` | Have the backend return a field name alongside each `layout_blocks` entry (rejected: backend scope change for a frontend milestone; the client-side lookup is correct and sufficient since `field_metadata` already has everything needed) |
 
 ## Known limitations
 - SPEC §6.3's "chunk over long segments beyond MAX_LLM_INPUT_TOKENS" behavior is
@@ -241,11 +245,20 @@ M12 (M1-M11 complete)
   browser/screenshot tool was available in this session — not a substitute
   for an actual visual check in a real browser, which the owner should still
   do before considering this milestone's UI final.
-- `/documents/{id}` links from the review queue and (eventually) the live
-  queue point at the M12 inspector route, which doesn't exist until M12
-  ships — these 404 until then. Acceptable within this session's single
-  continuous build sequence (M11→M12 back to back), not acceptable as a
-  shipped state on its own.
+- `/documents/{id}` links from the review queue pointed at the M12
+  inspector route before it existed — resolved now that M12 shipped in
+  this same session (confirmed live: the link returns 200, not 404).
+- Spreadsheet-sourced invoices in the inspector show a plain field list
+  with no confidence badge/method tag/evidence tooltip and no cell-level
+  bbox highlighting (M12 decisions log) — a real difference in what the
+  spreadsheet pipeline (M7) records versus the PDF/image pipeline (M5/M6),
+  not a frontend gap that can be fixed without a backend change.
+- No visual/screenshot verification was possible this session (no
+  headless browser tool available) — same caveat as M11. Click-to-focus
+  interaction correctness (does clicking a box really highlight the
+  right field, does the SVG overlay align with the rendered image) was
+  verified by reading the data flow and the live API responses it
+  depends on, not by actually clicking anything in a real browser.
 
 ## Owner notes (plain-language "how it works", one block per milestone)
 
@@ -1025,3 +1038,52 @@ confirmed by eye. Everything that could be proven by hitting the real running
 stack's real endpoints was proven that way; the owner should still open the
 page in an actual browser before trusting the UI is visually correct, not
 just functionally wired up.
+
+### M12 — Frontend: document inspector
+This is the screen a human reviewer actually spends their time in: a page
+image with boxes drawn over every piece of extracted text, an editable form
+sitting next to it showing exactly how confident the system is in each
+field and why, and a list of everything the validator flagged. Clicking any
+of the three — a box, a field, an issue — highlights the other two, so a
+reviewer can jump straight from "why is this flagged" to "where did that
+number come from" to "let me fix it" without hunting.
+
+**A real, structural difference between two of the project's extraction
+paths had to be confronted honestly, not smoothed over.** SPEC describes
+one UI — confidence badge, method tag, evidence tooltip — for every field
+on every invoice. Reading the real data a spreadsheet-sourced invoice
+actually carries showed that this isn't possible for spreadsheets the way
+it is for PDFs: a spreadsheet field records *which column it was mapped
+from*, not *where in the source it was found and how sure the system is*.
+Those are genuinely different kinds of evidence, and showing a confidence
+badge that doesn't correspond to anything real would be the UI-layer
+version of exactly the thing this whole project is built to avoid —
+inventing a value that isn't actually grounded. So spreadsheet invoices in
+this inspector get a simpler, honest view: the value and which column it
+came from, nothing invented on top.
+
+**The click-to-focus wiring needed a reverse lookup that doesn't exist
+anywhere in the backend's own data.** A page's text boxes are stored purely
+as "this text, at this position" — nothing ties any one box back to a
+specific invoice field. To make "click a box, highlight the matching form
+field" work, the browser itself has to compare the box someone clicked
+against every field's own recorded position and find the match. That
+comparison — not a new backend feature — is what actually makes the
+three-way clicking behave the way SPEC describes.
+
+**Live evidence, not just a build that compiled:**
+
+| What was tested | Result |
+|---|---|
+| A real PDF invoice's page, invoice detail, and page image, through the frontend's own proxy | All three return exactly the shapes the viewer and form code expect |
+| A real spreadsheet invoice's detail | Confirmed its field metadata has a completely different shape from a PDF invoice's — proving the two-UI-paths decision was necessary, not just cautious |
+| A real correction submitted through the proxy, exactly as the Save button would send it | Came back with the corrected field marked `method: MANUAL, confidence: 1.0`, matching what the badge/tag UI expects to render |
+| The validation-issues list for that same invoice, before and after the correction | The issue for the field that was just fixed disappeared from the list — proving the "Save → re-validate → issues refresh" loop actually works end to end |
+| A review-queue link that 404'd before this milestone | Now returns a real page |
+
+**Honest limitation, same as M11**: no headless browser was available in
+this session, so the actual visual result — do the boxes really line up
+with the image, does clicking one really highlight the right field — was
+verified through the data each piece depends on, not by watching it happen
+on screen. The owner should open this page for real before trusting it's
+visually correct, not just correctly wired.
