@@ -942,3 +942,97 @@ verification before trusting any SQL this milestone wrote.
    `test_validation.py`/`test_spreadsheet_pipeline.py` already needed to
    work around in earlier milestones; fixed the same way (vary bytes via
    an extra line of text).
+
+## M10 — Security pass
+
+### Tools used
+Claude Code (Sonnet 5), same setup. An Explore agent audited all 8 of
+SPEC §14's security areas against the real codebase (file:line
+references) before any code was written, so the plan targeted actual
+gaps instead of guessing. Live `pip install`/API-inspection calls
+against `slowapi`/`limits` confirmed the real constructor signatures and
+internal behavior (which `Limiter` instance a route decorator actually
+checks against) before wiring anything into `main.py`.
+
+### Prompts used (paraphrased, in order)
+1. "finish all ms man go" -- the same standing "finish everything first"
+   instruction carried forward from M7-M9, continued into M10 without a
+   new per-milestone prompt.
+2. Plan-mode continuation for M10: an Explore agent audited SPEC §14's 8
+   areas against the real codebase first; the plan itself was written
+   directly (not via a separate Plan-agent dispatch, given the narrow,
+   already-well-scoped 3-gap finding) and approved via `ExitPlanMode`.
+
+### What the AI produced
+- `backend/requirements.txt`: pinned `slowapi==0.1.10` plus its
+  transitive deps (`limits==5.8.0`, `deprecated==3.0.1`, `wrapt==2.5.2`),
+  all confirmed live via a real `pip install`, not guessed.
+- `backend/app/config.py`: `cors_allowed_origin`, `upload_rate_limit`.
+- `backend/app/services/rate_limit.py` (new): `api_key_identity`
+  (per-key, not per-IP, key_func), `_redis_storage_uri` (swaps to a
+  dedicated logical Redis DB index via `urlsplit`/`urlunsplit`),
+  `build_limiter`/`get_limiter` (lazy singleton -- confirmed necessary
+  by reading slowapi's own source, since its `.limit()` decorator checks
+  against whichever `Limiter` instance it was called on, not
+  `app.state.limiter`).
+- `backend/app/services/ingest.py`: `sanitize_filename_for_display`
+  (strips HTML-significant and control characters, truncates to 255
+  chars) -- a display-safety fix, not a storage fix, since
+  `final_storage_path()` was already confirmed to build paths purely
+  from the SHA-256 hash.
+- `backend/app/schemas.py`: `field_validator("filename")` on
+  `DocumentUploadResult`/`DocumentListItem`/`DocumentDetail` so every
+  response path sanitizes automatically.
+- `backend/app/main.py`: `CORSMiddleware` locked to one configured
+  origin, `SlowAPIMiddleware` + `RateLimitExceeded` exception handler
+  registration.
+- `backend/app/api/documents.py`: `@limiter.limit(...)` on
+  `POST /documents/upload` only (not a blanket API limiter).
+- `backend/tests/conftest.py`: an autouse fixture clearing the
+  rate-limit Redis namespace before every test (see bug #1 below).
+- 7 new unit tests (`test_rate_limit.py`) and 4 new unit tests
+  (filename sanitization, added to the existing `test_ingest.py`); 6 new
+  integration tests (`test_security.py`: CORS matching/non-matching
+  origin, 429-after-exceeding-limit, per-key isolation proven by
+  inspecting the real Redis key namespace, filename sanitization on both
+  the upload response and the document list).
+
+### What the human (owner) should verify independently
+- Read the decisions log's CORS entry and decide whether the "defense
+  in depth, not the primary boundary" framing is the right way to
+  present this in an interview, or whether it's worth building a second
+  consumer of the API just to make the CORS policy load-bearing.
+- Confirm `upload_rate_limit`'s default (`10/minute`) is a sane number
+  for a real demo -- it was picked as "comfortably testable," not
+  derived from any real traffic model.
+- Re-run `test_upload_rate_limit_is_keyed_by_api_key_not_global` yourself
+  and read its comment: it proves per-key isolation by inspecting the
+  real Redis key namespace rather than configuring two real API keys,
+  since this project ships with exactly one key by default. Decide if
+  that's a convincing enough proof or if a second-key test is worth
+  adding later.
+
+### Bugs found during this milestone (see PROGRESS.md "Decisions log" for full detail)
+1. The moment the upload rate limit went live, a full `pytest tests/ -q`
+   run went from passing cleanly to 28 unrelated test failures, all
+   `429 Too Many Requests`. Every integration test across the whole
+   project uploads documents using the same one development API key;
+   later tests in a long run inherited earlier tests' hit counts against
+   the same 10-per-minute bucket. Caught by running the *entire* suite,
+   not just the new security tests -- a targeted test run would never
+   have surfaced this. Fixed with an autouse `conftest.py` fixture that
+   clears the rate-limit counter before every test, keeping the real
+   limiting behavior fully exercised (its own dedicated test still
+   proves the 429 path) without letting it leak across unrelated tests.
+2. (Investigation, not a code bug) A full suite run appeared to hang for
+   over 30 minutes after the rate-limit fix. Direct inspection (process
+   state via `/proc`, worker Celery logs) showed the process was alive
+   and the backend was still making real progress -- the actual cause
+   was `test_pipeline.py`'s own 240-second poll timeout, hit because its
+   static `scan.png` fixture had already been deduped to `DUPLICATE` by
+   several earlier test runs that same session (the same pre-existing,
+   already-documented M4/M7 content-hash test-isolation gap, now simply
+   more likely to bite given how many times this suite was rerun during
+   M9/M10's build-and-verify cycles). Deleting the stale rows directly
+   resolved it; no code change, since this is a known, out-of-scope
+   limitation, not a new defect.

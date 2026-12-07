@@ -3,7 +3,7 @@
 Claude Code updates this file at the end of every milestone. The owner reads it before each session.
 
 ## Current milestone
-M10 (M1-M9 complete)
+M11 (M1-M10 complete)
 
 ## Milestones
 - [x] M1 Skeleton: compose, config, models, Alembic 0001, health/ready, Celery queues, Next.js shell + proxy, Makefile
@@ -15,7 +15,7 @@ M10 (M1-M9 complete)
 - [x] M7 Spreadsheet pipeline (§7)
 - [x] M8 Validation + corrections/audit + reprocess + watchdog (§8, §13)
 - [x] M9 Search + embeddings + cross-verify + export + stats (§9, §10)
-- [ ] M10 Security pass (§14)
+- [x] M10 Security pass (§14)
 - [ ] M11 Frontend: dashboard, upload, live queue
 - [ ] M12 Frontend: inspector
 - [ ] M13 Frontend: cross-verify + search
@@ -80,6 +80,13 @@ M10 (M1-M9 complete)
 | 2026-12-07 | `search_svc.py`'s fuzzy-ranker CTE and the final result SELECT's invoice join both collapse page-to-invoice fan-out explicitly (`GROUP BY`/`MAX()` in the fuzzy CTE; a `LATERAL ... ORDER BY segment_index LIMIT 1` join in the final SELECT) | Caught live: a real page can map to several invoice segments (e.g. a spreadsheet with many invoices all sourced from "page 1"), which crashed the fuzzy CTE's `ROW_NUMBER()` step with duplicate page ids and made the final SELECT's per-ranker scalar correlated subquery raise `CardinalityViolationError` the first time it hit a real multi-invoice document, not a synthetic one | Assume one invoice per page and skip the dedup (rejected: proven wrong the first time this ran against real spreadsheet-sourced data, not just a hypothetical) |
 | 2026-12-07 | Invoice-level search filters (supplier/date/total/requires_manual_review) are applied in the final SELECT after RRF fusion, not inside the `kw`/`sem` ranker CTEs themselves | SPEC says filters go "inside each ranker CTE," but `kw`/`sem` only have a page row to filter on at that point — the page-to-invoice range join those filters need would have to happen before ranking, which risks filtering based on the *wrong* invoice if a page maps to several. Document-level filters (`status`, `file_kind`) are applied inside the CTEs as SPEC describes; only the invoice-level ones are deferred | Join invoices into `kw`/`sem` and filter there too (rejected: a page with several invoice segments could get filtered in/out based on an arbitrary one of them before the real ranking even happens) |
 | 2026-12-07 | CSV formula-injection escaping (`escape_csv_formula_cell`) is applied uniformly to every string cell in the export, not a hand-picked column allowlist | SPEC's literal wording is "CSV cells starting with = + - @ are escaped," not "certain columns" — a uniform per-cell check can't silently miss a future free-text column the way a maintained allowlist could | Escape only `supplier_name`/`customer_name`/`invoice_number` (the columns most likely to carry injected text) (rejected: still an allowlist with the same silent-miss risk, just a shorter one) |
+| 2026-12-07 | CORS is built and locked to one configured origin (`settings.cors_allowed_origin`), even though the Next.js frontend's own server-side `/api/[...path]` proxy is the *only* thing that ever calls this backend from a browser context — confirmed live via grep, no other `frontend/src` code calls the backend directly | SPEC asks for CORS literally, and "no CORS policy at all" is a worse answer than "locked down, with the caveat that it's defense-in-depth given today's proxy architecture, not the primary boundary" — worth re-examining if a second frontend or direct API consumer is ever added | Skip CORS entirely since it's not exploitable through the shipped frontend (rejected: SPEC asks for it explicitly, and it's cheap, real hardening against a future architecture change) |
+| 2026-12-07 | Upload rate limiting (`slowapi`) is keyed by the literal `X-API-Key` header value (`api_key_identity`), not by IP (`slowapi`'s own default `key_func`) | SPEC's wording is explicit: "upload rate limit **per key**." Multiple legitimate callers can share one IP behind a NAT/corporate proxy; a leaked key, not an IP, is the thing actually worth throttling. Confirmed live via direct Redis inspection that the storage key is namespaced by the exact API key string (`LIMITS:LIMITER/dev-local-key/...`) | Use `get_remote_address` (slowapi's default) (rejected: contradicts SPEC's literal "per key" wording and would incorrectly share one limit across multiple callers behind the same IP) |
+| 2026-12-07 | The rate limiter's `Limiter` instance is a single lazy singleton (`get_limiter`, `app/services/rate_limit.py`), constructed once and shared between `main.py`'s `app.state.limiter`/`SlowAPIMiddleware` registration and `documents.py`'s `@limiter.limit(...)` route decorator | Caught by reading slowapi's own source before wiring it in: the `.limit(...)` decorator checks limits against whichever `Limiter` instance it was called on (`self._check_request_limit`), not `app.state.limiter` — two separately-constructed `Limiter()` objects pointed at the same Redis storage would still work functionally (the storage, not the Python object, holds the real count) but would be needless, fragile duplication | Construct a second, separate `Limiter()` in `documents.py` (rejected: works by accident since both would share the same Redis storage URI, but is fragile and duplicates construction for no reason) |
+| 2026-12-07 | The rate limiter's Redis storage uses a dedicated logical DB index (`/2`) on the same physical Redis instance Celery already uses (broker/result backend on `/0`) | Keeps rate-limit counters out of Celery's own keyspace without standing up a second Redis instance — swap implemented via `urlsplit`/`urlunsplit` (not string slicing) so it's correct whether or not `redis_url` already has a path component and preserves any auth credentials in the URL | A separate Redis container just for rate limiting (rejected: real overkill for this project's scale; a logical DB index is the standard, lightweight way to separate keyspaces on one instance) |
+| 2026-12-07 | Rate limiting is scoped to `POST /documents/upload` only, via `@limiter.limit(...)` on that one route, not a blanket API-wide limiter | SPEC's literal wording is "upload rate limit per key" — singular, specific to uploads, the one endpoint that does real work per request (disk I/O, Celery dispatch, eventual LLM cost). A blanket limiter would risk breaking the frontend's own legitimate polling (SSE fallback, `GET /documents/{id}` every 3s per SPEC §12) for no SPEC-mandated benefit | Rate-limit every endpoint (rejected: scope creep beyond SPEC's specific wording, real risk of throttling legitimate polling traffic) |
+| 2026-12-07 | Filenames are sanitized at the Pydantic schema layer (`field_validator("filename")` on `DocumentUploadResult`/`DocumentListItem`/`DocumentDetail`, calling `ingest.py`'s `sanitize_filename_for_display`), not at the storage layer | Verified live: `final_storage_path()` already builds the on-disk path purely from the SHA-256 hash, never the filename — there is no path-traversal risk to fix at storage. The real gap is purely what a client that renders the stored filename sees; a schema-level fix applies automatically to every response path without each router needing to remember to call a sanitizer | Sanitize at ingest time before storing in the DB (rejected: would permanently lose the original filename for audit/debugging purposes, when the actual risk is purely in how a response renders it, not in what's stored) |
+| 2026-12-07 | `backend/tests/conftest.py` gained an autouse fixture that clears the rate-limit Redis namespace before every test | Caught live: a full `pytest tests/ -q` run went from 319 passing/0 unrelated failures to 28 spurious 429 failures the moment the upload rate limit was wired in — dozens of integration tests across many files all upload documents using the same shared `dev-local-key`, and later tests in the run inherited earlier tests' hit counts against the same 10/minute bucket. Clearing the counter before each test keeps the limiter's real behavior fully exercised (its own dedicated test still proves the 429 path) without letting it leak across unrelated tests | Raise the default limit high enough that the test suite never hits it (rejected: doesn't fix the underlying shared-global-state problem, just delays when it would resurface, and would weaken the production default for no real reason) |
 
 ## Known limitations
 - SPEC §6.3's "chunk over long segments beyond MAX_LLM_INPUT_TOKENS" behavior is
@@ -195,6 +202,23 @@ M10 (M1-M9 complete)
   `enable_seqscan = off` confirms the index itself works correctly and returns
   identical results). The real test of whether the HNSW index earns its keep at
   scale is M15's 1,000-page bundle, not today's few hundred rows.
+- CORS lock-down is defense-in-depth, not the primary security boundary — the
+  real boundary is that the browser never calls the backend directly in this
+  architecture (the Next.js frontend's own server-side proxy is the only
+  caller). Worth re-examining if a second frontend or direct API consumer is
+  ever added.
+- Rate limiting is scoped to the upload endpoint only, not every endpoint —
+  acceptable per SPEC's specific "upload rate limit per key" wording, but a
+  future milestone could extend it to `/cross-verify` or other work-doing
+  endpoints if abuse is ever observed there.
+- Rate limiter storage uses a Redis DB index (`/2`) on the same physical Redis
+  instance Celery uses (different logical index, same instance) — acceptable
+  for this project's scale; a high-traffic deployment might want a dedicated
+  Redis instance for rate-limit state.
+- Filename sanitization strips `< > & " '` and ASCII control characters and
+  truncates to 255 chars; it does not attempt full HTML-entity encoding or
+  Unicode normalization. Sufficient to prevent the SPEC-cited concern (a
+  malicious filename rendering as markup), not a general-purpose HTML sanitizer.
 
 ## Owner notes (plain-language "how it works", one block per milestone)
 
@@ -854,3 +878,60 @@ knowingly trades correctness for simplicity — invoice-level search filters
 applied after fusion instead of inside every ranker CTE — is written down in
 the decisions log with the specific reason a pre-fusion join would have been
 wrong, not just slower.
+
+### M10 — Security pass
+Most of SPEC's security checklist turned out to already be built, one piece
+at a time, across earlier milestones: the gatekeeper's magic-byte sniffing and
+content-addressed storage, non-root containers, the prompt-injection defenses
+and the grounding verifier, an audit trail, and a logging discipline that never
+writes a document's actual text or extracted values anywhere. An audit against
+SPEC's literal checklist (not assumptions) found exactly three real gaps: no
+CORS policy at all, no rate limiting at all, and no explicit step sanitizing a
+filename before handing it back to a client. This milestone closes those three.
+
+**The browser never talks to this backend directly, so CORS here is honest
+hardening, not the thing actually keeping anyone out.** Every real request from
+a user's browser goes through the frontend's own server; a direct cross-origin
+attack against the shipped app isn't reachable today. Built and locked down
+anyway, with that caveat written down rather than pretended away — a real
+security answer includes knowing which defenses are load-bearing and which are
+insurance against a future architecture change.
+
+**Rate limiting needed to be "per key," which turned out to mean "not the
+library's own default."** The library this project uses throttles by IP
+address unless told otherwise; SPEC's wording is specific that it should be
+per API key instead, since a shared office network or a corporate proxy can
+put many legitimate callers behind one IP, and a leaked key — not an IP — is
+the thing actually worth limiting. Proven correct by looking directly at what
+the rate limiter stores in Redis: the counter's name literally contains the
+API key it belongs to.
+
+**The single bug this milestone produced was caught by running the whole test
+suite, not a targeted check.** The moment the upload rate limit went live,
+twenty-eight unrelated tests across the project — tests that have nothing to
+do with security — started failing with "too many requests." Every integration
+test in the project uploads documents using the same one development API key,
+and the rate limiter doesn't know the difference between "one test hammering
+the endpoint on purpose" and "many separate tests each uploading one document."
+The fix was a small addition to the project's shared test setup that clears
+the counter before every test, so the real limiting behavior stays fully real
+and fully tested — a dedicated test still proves the 429 actually happens — but
+one test's uploads can no longer silently use up another, unrelated test's
+quota.
+
+**Live evidence, not just green tests:**
+
+| What was tested | Result |
+|---|---|
+| A request with the frontend's configured origin header | The CORS header comes back echoing that exact origin |
+| A request with an unrelated origin header | No CORS header comes back at all |
+| 12 real uploads in a row with the same API key | The first 10 succeed; the 11th and 12th are rejected with 429 |
+| The real Redis key the rate limiter wrote | Its name contains the literal API key it belongs to, confirming per-key (not shared) limiting |
+| A filename containing `<script>alert(1)</script>` | Comes back from both the upload response and the document list with the dangerous characters removed, in both cases without the upload itself failing |
+
+**Why this matters for the "explainable" priority**: three gaps were found by
+checking the spec's own wording against the real code, not by guessing what
+"secure" should mean — and each gap's fix is written down with why it was
+built that way, including the two places (CORS, rate limiter storage topology)
+where the honest answer is "this is good practice, not a proven-necessary fix
+for an attack this architecture is actually exposed to."
