@@ -16,6 +16,7 @@ from app.services.extraction.labels import (
     has_footer_signal,
     has_header_signal,
     normalize_label,
+    normalize_supplier_name,
 )
 
 # Mirrors eval/invoice_data.py's own TOTAL_LABELS/SUBTOTAL_LABELS/TAX_LABELS
@@ -142,3 +143,37 @@ def test_fuzzy_match_column_accepts_real_near_miss_above_85():
 
 def test_fuzzy_match_column_rejects_unrelated_text():
     assert not fuzzy_match_column("Random Column Header", COLUMN_SYNONYMS["total"])
+
+
+# --- normalize_supplier_name (M8 DUPLICATE_INVOICE/POSSIBLE_DUPLICATE) ------
+
+
+def test_normalize_supplier_name_strips_common_legal_suffixes():
+    assert normalize_supplier_name("Acme Inc.") == "acme"
+    assert normalize_supplier_name("Acme, LLC") == "acme"
+    assert normalize_supplier_name("Acme Corp") == "acme"
+    assert normalize_supplier_name("Acme Company") == "acme"
+    assert normalize_supplier_name("Acme Ltd") == "acme"
+
+
+def test_normalize_supplier_name_keeps_real_business_words():
+    # "Trading" is a real word in the business name, not a legal suffix --
+    # only the trailing "Co." gets stripped.
+    assert normalize_supplier_name("Acme Trading Co.") == "acme trading"
+    assert normalize_supplier_name("Harborview Caregiving Co") == "harborview caregiving"
+
+
+def test_normalize_supplier_name_unifies_two_real_fixture_variants():
+    # The exact case this rule exists for: two differently-suffixed
+    # spellings of the same real supplier must normalize identically so
+    # DUPLICATE_INVOICE's cross-document match actually fires.
+    assert normalize_supplier_name("Acme Co") == normalize_supplier_name("Acme Corp")
+
+
+def test_normalize_supplier_name_no_suffix_unchanged_apart_from_case():
+    assert normalize_supplier_name("Acme") == "acme"
+
+
+def test_normalize_supplier_name_none_and_empty_return_none():
+    assert normalize_supplier_name(None) is None
+    assert normalize_supplier_name("") is None

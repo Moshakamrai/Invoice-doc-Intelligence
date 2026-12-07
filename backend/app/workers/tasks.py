@@ -33,7 +33,7 @@ from app.models import (
     ValidationIssue,
 )
 from app.services import progress, segmenter, spreadsheet
-from app.services.extraction import grounding, heuristic, llm, merge
+from app.services.extraction import grounding, heuristic, labels, llm, merge
 from app.services.router_ocr import route_page
 from app.workers.celery_app import celery_app
 
@@ -506,6 +506,7 @@ def _upsert_invoice(
         invoice_number=fields["invoice_number"].value,
         invoice_date=_date_or_none(fields["invoice_date"].value),
         supplier_name=fields["supplier_name"].value,
+        normalized_supplier=labels.normalize_supplier_name(fields["supplier_name"].value),
         customer_name=fields["customer_name"].value,
         currency=fields["currency"].value,
         subtotal=_decimal_or_none(fields["subtotal"].value),
@@ -524,6 +525,7 @@ def _upsert_invoice(
             "invoice_number": stmt.excluded.invoice_number,
             "invoice_date": stmt.excluded.invoice_date,
             "supplier_name": stmt.excluded.supplier_name,
+            "normalized_supplier": stmt.excluded.normalized_supplier,
             "customer_name": stmt.excluded.customer_name,
             "currency": stmt.excluded.currency,
             "subtotal": stmt.excluded.subtotal,
@@ -954,6 +956,7 @@ def extract_spreadsheet_invoice(document_id: str, work_item: dict) -> dict:
             invoice_number=invoice_number,
             invoice_date=invoice_date,
             supplier_name=supplier_name,
+            normalized_supplier=labels.normalize_supplier_name(supplier_name),
             customer_name=customer_name,
             currency=currency,
             subtotal=subtotal,
@@ -973,6 +976,7 @@ def extract_spreadsheet_invoice(document_id: str, work_item: dict) -> dict:
                 "invoice_number": stmt.excluded.invoice_number,
                 "invoice_date": stmt.excluded.invoice_date,
                 "supplier_name": stmt.excluded.supplier_name,
+                "normalized_supplier": stmt.excluded.normalized_supplier,
                 "customer_name": stmt.excluded.customer_name,
                 "currency": stmt.excluded.currency,
                 "subtotal": stmt.excluded.subtotal,

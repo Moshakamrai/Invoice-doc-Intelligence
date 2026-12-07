@@ -88,6 +88,38 @@ def normalize_label(text: str) -> str:
     return text.lower()
 
 
+# SPEC §8's DUPLICATE_INVOICE/POSSIBLE_DUPLICATE rules compare "normalized
+# supplier" across documents -- schema.sql's own comment on
+# extracted_invoices.normalized_supplier already specifies the intended
+# shape: "lowercase, no punctuation / legal suffixes". A small, fixed list
+# of common legal-entity suffixes, stripped as whole trailing words only
+# (so "Company" the actual business-name word in "Acme Company Supplies"
+# isn't eaten, only a genuine trailing "Company").
+_LEGAL_SUFFIXES = (
+    "incorporated", "inc", "limited", "ltd", "llc", "corp", "corporation", "co", "company",
+)
+_LEGAL_SUFFIX_RE = re.compile(
+    r"\s+(?:" + "|".join(_LEGAL_SUFFIXES) + r")$"
+)
+
+
+def normalize_supplier_name(name: str | None) -> str | None:
+    """Lowercase, strip punctuation, strip a trailing legal-entity suffix
+    (Inc/LLC/Ltd/Co/Corp/...), collapse whitespace. Returns None for
+    None/empty input -- there is nothing to normalize, and normalized_supplier
+    should stay NULL rather than become an empty string."""
+    if not name:
+        return None
+    normalized = normalize_label(name)
+    # Strip at most one trailing suffix -- "Acme Trading Co Ltd" is a real
+    # (if unusual) double-suffix name; SPEC only asks for legal-suffix
+    # stripping broadly, not an iterative strip-until-fixpoint loop that
+    # could eat a genuine business-name word repeated by coincidence.
+    stripped = _LEGAL_SUFFIX_RE.sub("", normalized)
+    stripped = stripped.strip()
+    return stripped or normalized or None
+
+
 def _contains_label_at_word_boundary(normalized_text: str, normalized_label: str) -> bool:
     """Whole-word containment, not raw substring: "total" must not match
     inside "subtotal" (verified live: TOTAL_LABELS's "Total" was matching
