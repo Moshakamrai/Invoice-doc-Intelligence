@@ -3,7 +3,7 @@
 Claude Code updates this file at the end of every milestone. The owner reads it before each session.
 
 ## Current milestone
-M13 (M1-M12 complete)
+M14 (M1-M13 complete)
 
 ## Milestones
 - [x] M1 Skeleton: compose, config, models, Alembic 0001, health/ready, Celery queues, Next.js shell + proxy, Makefile
@@ -18,7 +18,7 @@ M13 (M1-M12 complete)
 - [x] M10 Security pass (§14)
 - [x] M11 Frontend: dashboard, upload, live queue
 - [x] M12 Frontend: inspector
-- [ ] M13 Frontend: cross-verify + search
+- [x] M13 Frontend: cross-verify + search
 - [ ] M14 Demo seed + CI + README draft (§16, §18)
 - [ ] M15 Full benchmark incl. 1,000-page bundle + evaluation report (§17)
 - [ ] M16 Docs, AI log, final review, fresh-clone test
@@ -96,6 +96,9 @@ M13 (M1-M12 complete)
 | 2026-12-08 | `DocumentBBoxViewer` renders spreadsheet documents as a plain table from `raw_text` with no cell-level highlighting, instead of SPEC's literal "table with highlighted cells" | Verified live: `document_pages.layout_blocks` is always `[]` for spreadsheet-sourced pages — there is no per-cell bbox anywhere in the data to highlight against. A real fix would require `services/spreadsheet.py` to start recording a cell reference per mapped field, which is backend scope beyond a frontend milestone | Fabricate approximate cell positions from column/row indices (rejected: would be a guessed, not grounded, position — the exact kind of invented-value risk CLAUDE.md's top priority warns against) |
 | 2026-12-08 | Click-to-focus wiring (viewer box, form field, issue row, all mutually clickable) uses one shared `focusedFieldName` string in the page component, passed down to three sibling components, rather than a pub/sub event bus or a state-management library | Three sibling components reacting to one shared piece of state is the simplest correct design for this scope — each child independently decides how "this is the focused field" renders (highlight a box, highlight an input, highlight a list row) by comparing against the same value, no new dependency needed | Add a small event-bus library or React Context with a reducer (rejected: over-engineered for three siblings and one string of shared state) |
 | 2026-12-08 | A reverse lookup (bbox string -> field name) is built client-side from the active invoice's own `field_metadata`, not derived from `layout_blocks` | `layout_blocks` (word-level OCR/digital-text boxes) has no field association at all — it's purely "this text, at this position," independent of which invoice field (if any) that position happens to also be the recorded evidence for. The only way to know "clicking this box should focus the invoice_number field" is to compare the clicked box's coordinates against every field's own recorded `bbox` in `field_metadata` | Have the backend return a field name alongside each `layout_blocks` entry (rejected: backend scope change for a frontend milestone; the client-side lookup is correct and sufficient since `field_metadata` already has everything needed) |
+| 2026-12-08 | Cross-verify's "row click opens both documents at the right page" is implemented as a client-side `invoice_number` -> `source_page_start` lookup (fetching both documents' invoice lists once per run, not per row), not a page number carried on the discrepancy itself | Verified live: a real `discrepancy_summary` entry carries `invoice_number` but no page number at all — `cross_verify.py`'s own comparison (M9) operates on `InvoiceSnapshot` objects that never had page info to begin with. Adding one would be a backend schema change outside this frontend milestone; invoice_number is already how the backend itself matches invoices across documents, so it's a correct, sufficient join key client-side too | Add a page number to `DiscrepancyOut` server-side (rejected: backend scope change; M13 is a pure frontend milestone and the client-side lookup is both correct and sufficient) |
+| 2026-12-08 | The M12 inspector's `DocumentBBoxViewer` gained an `initialPage` prop, read from the page route's own `?page=N` query param via `useSearchParams()` | SPEC explicitly asks for both cross-verify and search results to open the inspector "at the right page," not just the right document — the M12 component hardcoded page 1 with no way to seed a different starting page from outside, confirmed by reading the component before relying on it (same category of "found a real, necessary gap in already-shipped code" as M11's `progress.py` fix) | Have the inspector always start at page 1 and make the user manually navigate (rejected: directly contradicts SPEC's explicit wording for both pages linking into the inspector) |
+| 2026-12-08 | Search result snippet highlighting is a plain client-side substring wrap (`<mark>` around literal query-term matches), not a real text-search-aware highlighter | SPEC asks for "highlighted snippets" without specifying the highlighting algorithm; a literal substring match is simple, correct for the common case, and doesn't require duplicating Postgres's own `ts_rank_cd`/lexeme-matching logic in the browser just to decide what to bold. Documented as a known limitation (won't highlight a word form the keyword ranker matched via stemming but the literal query string doesn't contain) rather than silently claimed as equivalent to the backend's own ranking logic | Reimplement English stemming/lexeme matching client-side to highlight exactly what Postgres's keyword ranker matched (rejected: real complexity for a cosmetic feature, duplicating logic that already lives correctly in the database) |
 
 ## Known limitations
 - SPEC §6.3's "chunk over long segments beyond MAX_LLM_INPUT_TOKENS" behavior is
@@ -259,6 +262,17 @@ M13 (M1-M12 complete)
   right field, does the SVG overlay align with the rendered image) was
   verified by reading the data flow and the live API responses it
   depends on, not by actually clicking anything in a real browser.
+- Cross-verify's page-jump links (M13) only resolve for a discrepancy
+  whose `invoice_number` has a match on the relevant side — a
+  `MISSING_IN_TARGET`/`MISSING_IN_SOURCE` row has nothing on the missing
+  side to look up, so only one of the two documents gets an "open" link
+  for those rows.
+- Search snippet highlighting is a literal substring match, not aware of
+  the keyword ranker's own stemming/lexeme matching (M13 decisions log)
+  — may under-highlight on a query that Postgres matched via a word form
+  the literal query string doesn't contain verbatim.
+- No visual/screenshot verification was possible this session for
+  `/cross-verify` or `/search` either — same caveat as M11/M12.
 
 ## Owner notes (plain-language "how it works", one block per milestone)
 
@@ -1087,3 +1101,47 @@ with the image, does clicking one really highlight the right field — was
 verified through the data each piece depends on, not by watching it happen
 on screen. The owner should open this page for real before trusting it's
 visually correct, not just correctly wired.
+
+### M13 — Frontend: cross-verify + search
+The last two of the four planned screens: a page to pick two documents and
+see exactly where they disagree, and a page to search across everything
+that's been uploaded. Both backends were already fully built and tested
+three milestones ago (M9) — this was about giving them a face, the same
+situation the inspector was in during M12.
+
+**A real gap turned up in data that had already shipped twice before.**
+Both new pages need to open the inspector at a specific page, not just a
+specific document — a cross-verify discrepancy should jump straight to the
+page where the mismatch actually is, and a search result should open on the
+exact page it was found on. The inspector built in M12 never had a way to
+do that; it always started on page one, no matter how it was reached. That's
+a real, fixable gap in already-finished work, not something new this
+milestone invented — caught the same way M11's SSE payload gap was caught,
+by reading the actual component before assuming it could do something SPEC
+needed.
+
+**A genuinely missing piece of data had to be worked around, not
+invented.** The reconciliation engine tells you which invoice fields
+disagree between two documents, but it never recorded which page either
+invoice lives on — it was never built to need that. Rather than add that to
+the backend mid-milestone (out of scope for a frontend-only milestone) or
+quietly pretend the page number exists, the page is found a different,
+already-correct way: by looking up the matching invoice number in each
+document's own invoice list, the same way the backend itself already
+matches invoices across documents. Written down as a deliberate choice,
+not left unexplained.
+
+**Live evidence, not just a build that compiled:**
+
+| What was tested | Result |
+|---|---|
+| Both new pages (`/cross-verify`, `/search`) through the frontend's real proxy | Both return a real page, not an error |
+| A real cross-verify run between two real documents, fetched again through the list endpoint | Matches the exact shape the discrepancy table and summary bar expect |
+| A real hybrid search, and the same search again with a file-kind filter applied | Both return results in the shape the results list expects, and the filtered version correctly narrows what comes back |
+| The invoice list of a real multi-page document | Confirmed it carries the page number needed for the cross-verify page-jump lookup to actually work |
+
+**Honest limitation, same as M11/M12**: no headless browser was available
+this session, so whether the page actually lands on the right page when a
+link is clicked, and whether the highlighted search terms look right, was
+confirmed through the underlying data and logic, not by watching it happen
+on screen.

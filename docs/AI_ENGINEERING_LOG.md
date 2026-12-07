@@ -1222,3 +1222,75 @@ the way Radix-based components do (Base UI always renders its own
 with `asChild`), and a narrowed `invoice` variable wasn't tracked as
 non-null across nested function declarations below its own guard clause
 (fixed by re-binding to a new `const` right after the guard).
+
+## M13 — Frontend: cross-verify + search
+
+### Tools used
+Claude Code (Sonnet 5), same setup. No headless-browser/screenshot tool
+available this session (same as M11/M12) -- verification relied on
+curl against the real running stack through the frontend's own proxy.
+
+### Prompts used (paraphrased, in order)
+1. "finish all ms man go" -- the same standing instruction carried
+   forward from M7-M12, continued into M13.
+2. Mid-session: the user asked how long was left and said to continue;
+   gave a rough milestone-count estimate (4 remaining: M13-M16) and
+   kept going per the standing instruction.
+3. Plan-mode continuation for M13: read the real `discrepancy_summary`
+   shape and the M12 inspector's own page-state handling live before
+   writing the plan -- found that cross-verify discrepancies carry no
+   page number at all, and the inspector had no way to open on a
+   specific page from outside. Approved via `ExitPlanMode`.
+
+### What the AI produced
+- `frontend/src/lib/api.ts` (extended): `CrossVerifyRequest`,
+  `DiscrepancyOut`, `CrossVerifyDetail`, `CrossVerifyListResponse`,
+  `SearchResultOut`, `SearchResponse`, `SearchFilters` types +
+  `runCrossVerify`/`listCrossVerifyRuns`/`getCrossVerifyRun`/`search`
+  fetch helpers, shapes confirmed against live responses.
+- `frontend/src/lib/constants.ts` (extended): `SEARCH_MODES` (mirrors
+  `search_svc.py`'s own tuple), `SEVERITY_BADGE_VARIANT` (promoted from
+  a local const in M12's `ValidationBadgeList.tsx` to a shared export,
+  since M13's cross-verify discrepancy table needed the identical
+  severity-color convention).
+- `frontend/src/components/DocumentBBoxViewer.tsx` (modified): added an
+  `initialPage` prop seeding the existing `activePage` state, instead of
+  always starting at page 1.
+- `frontend/src/app/documents/[id]/page.tsx` (modified): reads `?page=N`
+  via `useSearchParams()`, passes it through as `initialPage`.
+- `frontend/src/app/cross-verify/page.tsx` (new): document pickers, run
+  button, summary bar, discrepancy table with a type filter, row-level
+  page-jump links (built from a client-side `invoice_number` ->
+  `source_page_start` lookup against both documents' own invoice lists,
+  fetched once per run), run history.
+- `frontend/src/app/search/page.tsx` (new): query + mode select, a
+  filter panel matching the backend's real query params exactly,
+  results with ranker badges and a simple literal-substring snippet
+  highlighter, each result linking to `/documents/{id}?page={n}`.
+- `frontend/src/app/page.tsx` (small addition): nav links to the two
+  new pages from the dashboard header.
+
+### What the human (owner) should verify independently
+- Open `/cross-verify` and `/search` in a real browser -- same caveat
+  as M11/M12, no visual/interaction verification was possible this
+  session.
+- Confirm the cross-verify page-jump links actually land on the right
+  page for a real multi-invoice bundle, not just the synthetic
+  single-invoice documents used for this session's live verification.
+- Decide whether the snippet highlighter's literal-substring limitation
+  (PROGRESS.md's M13 known limitations) is worth a more sophisticated
+  highlighter later, or is fine as-is for a cosmetic feature.
+
+### Bugs found during this milestone
+1. `DocumentBBoxViewer`'s active page was hardcoded to `1` with no way
+   to seed a different starting page -- both new pages in this
+   milestone need to open the inspector at a specific page (a
+   discrepancy's page, a search result's page), which was structurally
+   impossible before this fix. Caught by reading the M12 component
+   before relying on it to do something it had never been built to do,
+   not assumed from SPEC's wording alone.
+2. (TypeScript-only, caught before commit) Base UI's `Select`/`onValueChange`
+   can emit `null` (unlike the Radix convention this project's earlier
+   components implicitly assumed) -- two call sites in the new
+   cross-verify and search pages needed a null check before passing the
+   value to a `string`-typed setter.
