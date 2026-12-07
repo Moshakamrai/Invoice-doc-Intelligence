@@ -3,7 +3,7 @@
 Claude Code updates this file at the end of every milestone. The owner reads it before each session.
 
 ## Current milestone
-M7 (M1-M6 complete)
+M8 (M1-M7 complete)
 
 ## Milestones
 - [x] M1 Skeleton: compose, config, models, Alembic 0001, health/ready, Celery queues, Next.js shell + proxy, Makefile
@@ -12,7 +12,7 @@ M7 (M1-M6 complete)
 - [x] M4 Pipeline fan-out + page extraction Tier 1/2 + SSE progress + page image endpoint (§2, §4, §12)
 - [x] M5 Segmentation + heuristic extraction + grounding + bbox + confidence (§5, §6.2, §6.4, §6.5)
 - [x] M6 LLM extractor + cascade gate + cost tracking (§6.1, §6.3)
-- [ ] M7 Spreadsheet pipeline (§7)
+- [x] M7 Spreadsheet pipeline (§7)
 - [ ] M8 Validation + corrections/audit + reprocess + watchdog (§8, §13)
 - [ ] M9 Search + embeddings + cross-verify + export + stats (§9, §10)
 - [ ] M10 Security pass (§14)
@@ -56,6 +56,15 @@ M7 (M1-M6 complete)
 | 2026-12-07 | `llm_price_input_per_m`/`llm_price_output_per_m` changed from `float` to `Decimal` in `config.py` | They multiply directly into `llm_calls.cost_usd`, which is `NUMERIC(10,6)` end to end — CLAUDE.md's Decimal-for-money rule makes no exception for a price constant just because it's sourced from an env var rather than extracted document text. `pydantic-settings` parses `Decimal` from env strings natively, confirmed via a live unit test | Keep `float` and cast to `Decimal` only at the final multiply (rejected: still carries binary float rounding error into the intermediate values before the cast) |
 | 2026-12-07 | Verified live that `openai==3.65.0`'s `OpenAI()` client raises `OpenAIError` at construction time if `api_key` resolves falsy, despite the constructor's type hint allowing `None` (`_enforce_credentials=True` by default) | A real code-breaking finding, not just a test artifact: the originally-planned `api_key=settings.llm_api_key or None` would have failed at runtime against Ollama (which has no real API key) the same way it failed in a mocked unit test. Fixed with a non-empty placeholder string (`"not-required-by-this-provider"`) when no real key is configured — Ollama's OpenAI-compatible endpoint ignores the key entirely | Pass `_enforce_credentials=False` to the client constructor (rejected: an underscore-prefixed, undocumented constructor flag is a less stable fix than simply satisfying the documented non-empty-string requirement) |
 | 2026-12-07 | Verified live against the real Ollama + `qwen2.5:7b-instruct` combination that `strict: true` structured-output mode is accepted (HTTP 200) but does not guarantee the response content matches the schema's *semantic* intent, only its JSON *shape* | A test request with a schema requiring `total` to be a plain decimal string still got back `"The total due is 100.00"` (a sentence) — a valid string, technically schema-conformant, but not what the field means. This directly confirms SPEC §6.3's required JSON-mode-plus-repair-retry fallback is a path this project's actual model will genuinely exercise, not defensive code for a hypothetical weaker provider | Trust `strict: true` alone and skip the fallback path (rejected: proven live to let semantically-wrong-but-shape-valid output through) |
+| 2026-12-07 | `document_pages.page_number` and `extracted_invoices.segment_index` for spreadsheet rows are both synthesized as single global sequential counters, assigned in one single-threaded pre-pass (sheets in workbook order, row-windows/groups in row order within a sheet) before any Celery fan-out | Neither column has a natural spreadsheet equivalent and both carry `UNIQUE(document_id, ...)` constraints; computing the index inside a parallel per-group task would make a retried/redelivered task's index depend on timing, breaking the idempotent-upsert pattern every other pipeline stage already relies on | Encode `(sheet_index, window_index)` into one integer (rejected: an arbitrary magic cap on windows-per-sheet for no real benefit, since `sheet_name`/`row_start`/`row_end` already carry the real meaning as separate columns) |
+| 2026-12-07 | `extracted_invoices.source_page_start`/`source_page_end` for a spreadsheet-sourced invoice are set to the synthesized `page_number` of the `document_pages` row-window containing that invoice's rows (both equal for every real fixture, since no sheet here spans a 200-row window boundary) | Keeps the column's semantics ("which `document_pages` rows back this invoice") consistent with the PDF path's semantics (a page range), so the existing invoices API and any future "jump to source" UI keep working unchanged | Hardcode both to `1` mirroring the PDF path's unrelated default (rejected: would point every spreadsheet invoice at the first row-window regardless of which sheet it actually came from) |
+| 2026-12-07 | `extraction/llm.py`'s strict->JSON-mode->repair-retry cascade generalized into one `_run_cascade(..., response_model)` function (parameterized over a Pydantic model + PEP 695 type params), shared by both `extract_with_llm` (`InvoiceExtraction`) and the new `map_headers_with_llm` (`HeaderMapping`) | The two cascades are identical in shape — only the schema and prompt differ. Writing a second near-identical retry/fallback copy for header mapping would let a future bug fix to one path drift from the other, unnoticed | Write `map_headers_with_llm` as a separate, parallel implementation (rejected: duplicates ~80 lines of retry/fallback logic this project already built and tested once) |
+| 2026-12-07 | Sheet routing (`classify_sheet`) is decided purely from column-mapping outcome, not sheet name: invoice-number + at least one amount column (subtotal/tax/total) -> `INVOICE_HEADER`; quantity+unit_price+line_total columns (and no invoice-number column) -> `LINE_ITEMS_ONLY`; otherwise -> `UNROUTED` (indexed for search, no invoice records) | SPEC's own wording leans on column shape ("sheets with hours, rate, amount columns"), and a real-world workbook could name its ledger sheet anything — sheet name is not a generalizable signal. Reuses `heuristic.py`'s existing line-item synonym vocabulary (already lifted into `labels.COLUMN_SYNONYMS`) instead of a second hand-rolled list | Route by sheet name/keyword matching (rejected: fragile, and the real "AP Ledger"/"Caregiver Timesheets"/"Billing Summary" fixture set proves column-shape routing works correctly without needing name heuristics at all) |
+| 2026-12-07 | `LINE_ITEMS_ONLY` sheets (e.g. "Caregiver Timesheets") get exactly one synthetic `extracted_invoices` row per sheet (`invoice_number=null`, every data row becomes a line item under it), not one row per data row | SPEC explicitly calls out that timesheet/billing-style sheets need a synthetic parent record "so cross-verification works on them too" — a bare list of ungrouped line items with no parent invoice would have nothing for cross-verification to anchor against | One `extracted_invoices` row per data row, no grouping (rejected: contradicts SPEC's explicit synthetic-parent-record requirement) |
+| 2026-12-07 | `UNROUTED` sheets (e.g. "Billing Summary": `Supplier, Invoice Count, Total Billed`) produce zero `extracted_invoices`/`invoice_line_items` rows, but are still indexed into `document_pages` for search | SPEC doesn't ask for per-supplier aggregate rollups to become pseudo-invoices, and inventing one from an aggregate row (no real invoice number, no real line items) would violate CLAUDE.md's "never invent values" priority more than it would help | Synthesize a pseudo-invoice from the aggregate row anyway (rejected: the row has no real invoice number or line items to ground a record in) |
+| 2026-12-07 | `validate_xlsx` opens the upload as a binary file object (`temp_path.open("rb")`) and passes that to `openpyxl.load_workbook`, instead of passing the path directly | Found live while spot-checking a real XLSX upload through the API: `openpyxl.load_workbook(path)` rejects a path purely by its filename suffix, before looking at content at all. The gatekeeper's temp files are named `{uuid}.part` (same root cause M4 already hit with PyMuPDF, worked around there via `filetype="pdf"`) — every real XLSX upload through the live API was being marked `CORRUPTED` regardless of actual validity until this fix | Rename the temp file with a `.xlsx` suffix before validating (rejected: more moving parts than simply not giving openpyxl a path to judge by suffix at all) |
+| 2026-12-07 | `spreadsheet.cell_to_date` tries `datetime.fromisoformat(value)` before falling back to `parse_date` for a string cell | A real `date`/`datetime` cell (from an Excel serial date) crosses the Celery task boundary as its `.isoformat()` string, since JSON has no native date type (e.g. `"2026-10-19T00:00:00"`) — a shape `parse_date`'s format list doesn't cover, since that function is tuned for text actually printed in a document, not a Python isoformat round-trip. Caught via a live spot-check upload: a genuine Excel serial date cell was silently coming back as a null `invoice_date` end to end | Add a new explicit datetime-isoformat case to `parse_date` itself (rejected: `parse_date` is shared with the free-text extraction path and tuned for document text, not a serialization round-trip; keeping the isoformat handling local to `cell_to_date` keeps that function's contract unchanged) |
+| 2026-12-07 | Spreadsheet-sourced header fields get `overall_confidence = 1.0` when cleanly mapped by the synonym/rapidfuzz path, `0.75` when the LLM header-mapping fallback had to resolve a column — no grounding/heuristic search pass is run over spreadsheet cells | SPEC §7 doesn't ask for §6.4's grounding pass over spreadsheet cells the way it does for PDF/OCR text, since a mapped cell's value already *is* the evidence — there's no free-text search involved. The two-tier confidence constant keeps an LLM-assisted spreadsheet mapping from being silently treated as more confident than a heuristic PDF extraction for no real reason | Always set `overall_confidence = 1.0` regardless of mapping method (rejected: would make an LLM-guessed column mapping look exactly as trustworthy as an exact synonym match) |
 
 ## Known limitations
 - SPEC §6.3's "chunk over long segments beyond MAX_LLM_INPUT_TOKENS" behavior is
@@ -84,10 +93,24 @@ M7 (M1-M6 complete)
   to `data/eval` at all (see decisions log). Covered instead by synthetic in-test
   fixtures and a manual curl spot-check (see M5 owner notes below) against a
   realistic eval-dataset-shaped invoice.
-- Spreadsheets (XLSX/XLS/CSV) still get the same honestly-scoped
-  `SPREADSHEET_PIPELINE_NOT_YET_IMPLEMENTED` audit-log stub from M3 — `process_document`
-  explicitly does not force them through the page-batch path, since there's no "page"
-  concept for a spreadsheet. Real parsing lands in M7.
+- A sheet with both an invoice-number column and quantity/unit_price/line_total-shaped
+  columns classifies as `INVOICE_HEADER` (the first branch wins), per `classify_sheet`'s
+  decision rule (see decisions log) — correct for a true invoice-detail sheet (line
+  items with a repeated invoice number per row), but would mis-route a timesheet that
+  happens to also carry a stray "Invoice Number" column. No real fixture exercises this
+  overlap; documented rather than built against speculatively.
+- `group_invoice_rows`'s repeated-invoice-number-becomes-line-items path (an invoice
+  whose rows span more than one 200-row window) is implemented and unit-tested against
+  constructed data, but not exercised by any real fixture — every real AP-ledger-shaped
+  sheet here is well under 200 rows and one-row-per-invoice (summary-ledger shape).
+- `backend/tests/integration/test_pipeline.py`'s OCR test (M4, pre-existing, not
+  touched by M7) has the same global-content-hash-dedup test-isolation gap
+  `test_spreadsheet_pipeline.py` was found and fixed to have: its `scan.png` fixture
+  is a static file with no per-run uniqueness or cleanup fixture, so re-running the
+  full suite multiple times within one session (as happened repeatedly while building
+  M7) can intermittently time out waiting for a status that will never arrive because
+  the upload was deduped to `DUPLICATE`. Out of M7's scope to fix (different milestone's
+  test file); worth applying the same fix (unique content + teardown fixture) later.
 - Frontend is a placeholder page; real dashboard/inspector/search UI land in M11-M13.
 - M5's API adds invoice list/detail endpoints but no reprocess or correction
   endpoint yet — that needs the validation/correction model from M8.
@@ -556,3 +579,82 @@ extraction logic when it wasn't. Verifying each layer independently (GPU
 residency, container networking, schema conformance, SDK credential handling)
 before trusting any end-to-end test result is what actually caught all of the
 above before they became confusing test failures later.
+
+### M7 — Spreadsheet pipeline
+This milestone gives XLSX/XLS/CSV uploads a real pipeline, replacing the honest
+`SPREADSHEET_PIPELINE_NOT_YET_IMPLEMENTED` stub M3 left behind. It reuses the same
+overall shape as the PDF/image pipeline (fan-out -> chord -> callback), but the
+actual unit of work is completely different: there's no "page" to render or OCR,
+just rows in a sheet that need to be mapped onto the same fixed invoice-field
+schema every other extraction path already produces.
+
+**The core new problem this milestone had to solve**: a spreadsheet's column
+headers are free text ("Invoice Number", "Inv #", "Reference" all mean the same
+thing), so before any row can become an invoice, its header row has to be found
+and its columns mapped onto the fixed target fields. This reuses SPEC's own
+synonym-dictionary-plus-rapidfuzz approach (threshold 85, verified live against
+real near-miss and false-positive cases), with an LLM fallback only when the
+cheap path leaves a required column unmapped — the same "free path first, LLM
+only when genuinely needed" pattern M6 already established for header-field
+extraction, now generalized (one shared retry/fallback cascade, not two copies)
+so the header-mapping LLM call reuses the exact machinery M6 built.
+
+**Deciding which sheets are invoices at all was the other real design problem.**
+SPEC's wording ("timesheet/billing sheets with hours, rate, amount columns map to
+line items too") doesn't fully specify the rule, so this milestone had to invent
+one: route purely by what each sheet's columns map to, never by sheet name. An
+invoice-number column plus an amount column means real invoice records; hours/
+rate/amount-shaped columns with no invoice number means a line-items-only sheet
+that gets one synthetic parent invoice (so cross-verification has something to
+anchor to, per SPEC's explicit callout); anything else gets indexed for search
+but produces no invoice records at all — a `Supplier, Invoice Count, Total Billed`
+rollup sheet has no real invoice number or line items to honestly ground a record
+in, and inventing one would be exactly the kind of fabricated value CLAUDE.md
+forbids.
+
+**Live evidence against the real eval fixtures** (not just synthetic test data —
+`data/eval/spreadsheets/ledger.xlsx`, `.xls`, and all three CSV variants, uploaded
+through the actual running API from the host):
+
+| Fixture | Result |
+|---|---|
+| `ledger.xlsx` (3 sheets) | 8 real AP-Ledger invoices (e.g. `INV-52622` / Harborview Caregiving Co / `2453.05` total, matching the known ground truth exactly) + 1 synthetic "Caregiver Timesheets" invoice with 10 correct line items + 0 invoices from "Billing Summary" (correctly routed `UNROUTED`, still searchable) |
+| `ledger.xls` (1 sheet, legacy binary format via `xlrd`) | Same 8 invoices, byte-for-byte identical field values to the XLSX — confirms the XLS code path (including real Excel date-serial conversion) is genuinely correct, not just "happens to work on one format" |
+| `ledger_utf8.csv` / `ledger_semicolon.csv` | Same 8 invoices each — the semicolon file's delimiter was correctly auto-detected, not defaulted to comma |
+| `ledger_latin1.csv` | Same 8 invoices, with the one row carrying a genuinely non-ASCII supplier name (`Riverside Médical Distributors`) decoding correctly — `charset_normalizer`'s encoding detection is exercised against real non-ASCII bytes, not a fixture that happened to contain none |
+
+Also confirmed directly against Postgres (not just the API): a real 3-sheet upload
+produces sequential `page_number` values `1, 2, 3` in workbook order, and
+re-running `parse_spreadsheet` against an already-`COMPLETED` document produces
+zero duplicate rows and identical invoice IDs — the idempotent-upsert pattern
+every other pipeline stage uses holds for spreadsheets too.
+
+**Two real bugs found by actually running this against live data, not just
+reading the code:**
+1. The totals-row detector (used to skip a ledger's trailing "Total Due" summary
+   row during invoice grouping) bailed out the instant the invoice-number column
+   held *any* text, before ever checking whether that text was a totals label —
+   but a totals row's label usually lands in exactly that column, since it's
+   first. A real `Total Due` row was silently misgrouped as a fake invoice with no
+   real invoice number until this was fixed and covered by a unit test.
+2. `validate_xlsx` passed the gatekeeper's `{uuid}.part` temp-file path straight
+   to `openpyxl.load_workbook`, which rejects an unrecognized filename suffix
+   before even opening the file — every real XLSX upload through the live API was
+   being marked `CORRUPTED` regardless of its actual validity. Caught during this
+   milestone's own live spot-check (the exact kind of check CLAUDE.md's "never
+   claim done without evidence" rule exists for), not by reading the code. Fixed
+   by opening the temp file as a binary file object instead of passing its path.
+3. (Found after the first fix, same spot-check session) A real Excel serial date
+   cell crosses the Celery task boundary as its `.isoformat()` string, since JSON
+   has no native date type — a shape the existing date-parsing function doesn't
+   recognize. A genuine date cell was silently coming back as a null
+   `invoice_date` end to end until `cell_to_date` was taught to try
+   `datetime.fromisoformat` first.
+
+**Why the live spot-check mattered here specifically**: all three bugs above
+passed every unit test cleanly — the totals-row bug's unit test used a
+differently-shaped input that didn't trigger it until rewritten, and the two
+Celery-boundary bugs are invisible to any test that calls the parsing functions
+directly with native Python objects instead of the JSON-serialized strings that
+actually cross a real task boundary. Only uploading the real fixtures through the
+real API, with real Celery tasks actually dispatched, surfaced them.

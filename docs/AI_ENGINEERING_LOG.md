@@ -561,3 +561,139 @@ against; `build_prompt_input` truncates in-order instead, with a structured log
 line when it actually does. No real validator yet (§8, M8) — the line-item math
 check this milestone needed for its own gate logic is intentionally narrow and
 self-contained so M8 can reuse it rather than duplicate it.
+
+## M7 — Spreadsheet pipeline
+
+### Tools used
+Claude Code (Sonnet 5). Entirely local work — no new infrastructure beyond
+rebuilding the Docker images and uploading real files through the running stack.
+
+### Prompts used (paraphrased, in order)
+1. "no no finish everything first then I will prep for the interview" — explicit
+   instruction to complete all remaining milestones (M7-M16) before any
+   interview-prep activity begins; carried forward as a standing constraint for
+   this and all subsequent milestones in this build.
+2. Plan-mode continuation for M7: produced a plan covering the `page_number`/
+   `segment_index` synthesis scheme for spreadsheets (no natural page concept),
+   sheet classification by column shape rather than name, the generic LLM
+   cascade refactor needed to reuse M6's retry logic for header mapping, and a
+   `FORMULA_NOT_CALCULATED` validation rule written early (mirroring M6's own
+   precedent of writing a self-contained SPEC §8 rule before M8's real validator
+   exists). Approved via `ExitPlanMode`.
+3. During implementation, a scoped question on how to fix a real-but-narrow
+   test-isolation bug found while re-running the new integration suite twice
+   back to back (ingest.py's permanent content-hash dedup colliding with a
+   byte-identical fixture across runs): per-run unique content plus a teardown
+   fixture, generate the fixture dynamically with a new test dependency, or
+   accept `DUPLICATE` as a valid outcome in the one affected test. User chose
+   the per-run-uniqueness-plus-teardown approach.
+
+### What the AI produced
+- `backend/app/services/extraction/labels.py`: `COLUMN_SYNONYMS` (spreadsheet
+  column-header synonym dictionary, 12 target fields) and `fuzzy_match_column`
+  (rapidfuzz, SPEC's exact 85 threshold, verified live against a real near-miss
+  that scores 96 and a close variant that scores 80 and correctly does not
+  match). `heuristic.py`'s existing PDF-table column matcher now imports the
+  line-item subset from here instead of maintaining a second copy.
+- `backend/app/services/extraction/schemas.py`: `HeaderMapping`, explicit named
+  fields matching `InvoiceExtraction`'s own style so the strict-schema LLM call
+  path stays genuinely strict.
+- `backend/app/services/extraction/llm.py`: generalized the existing
+  strict->JSON-mode->repair-retry cascade into one `_run_cascade(...,
+  response_model)` function (PEP 695 type parameters), shared by
+  `extract_with_llm` and the new `map_headers_with_llm` — proven via tests that
+  mirror the exact mocked-`openai`-client pattern M6 already established, now
+  parameterized over both `InvoiceExtraction` and `HeaderMapping`.
+- `backend/app/prompts/map_headers_v1.md`: the header-mapping system prompt,
+  mirroring `extract_invoice_v1.md`'s untrusted-data framing, explicit that this
+  is a column-identification task (map header text to a target field or null),
+  never a data-extraction task.
+- `backend/app/services/spreadsheet.py` (new, ~400 lines): `parse_workbook`
+  (XLSX via openpyxl read_only+data_only, XLS via xlrd with real date-serial
+  conversion, CSV via `charset_normalizer`+`csv.Sniffer` with the same
+  multi-line-consistency check M3's gatekeeper already uses), `detect_header_row`,
+  `map_columns`, `classify_sheet` (the three-way `INVOICE_HEADER`/
+  `LINE_ITEMS_ONLY`/`UNROUTED` routing rule), `parse_rows` (formula-cell
+  detection via a second `data_only=False` read, totals-row skipping),
+  `build_row_windows` (200-row search-index windows), `group_invoice_rows`
+  (summary-ledger vs. repeated-number-as-line-items), `build_line_items_only_group`.
+- `backend/app/workers/tasks.py`: `parse_spreadsheet` (replaces the M3 stub;
+  builds the full ordered work-item list across the whole workbook in one
+  pre-pass, dispatches `extract_spreadsheet_invoice` as a chord),
+  `extract_spreadsheet_invoice` (upserts header fields straight from mapped
+  columns, writes `{sheet,row,col}` line-item bbox JSON, writes
+  `FORMULA_NOT_CALCULATED` warnings), `after_spreadsheet_fields` callback.
+- `backend/app/schemas.py`: added `source_sheet` to `InvoiceDetail` and
+  `sheet_name`/`row_start`/`row_end` to `DocumentPageDetail` — both existed on
+  the ORM models and were being populated by the new pipeline, but no API
+  response exposed them, found while writing this milestone's own integration
+  test assertions.
+- `backend/app/services/ingest.py`: fixed `validate_xlsx` to open the upload as
+  a binary file object instead of passing its path to `openpyxl.load_workbook`.
+- `eval/spreadsheets.py`: back-filled a real Excel serial date cell (not just a
+  plain ISO string) and genuine non-ASCII Latin-1 content into the eval fixture
+  generator, closing a gap found while planning this exact milestone's date/
+  encoding-handling code.
+- 29 new unit tests for `spreadsheet.py` (header detection, column mapping,
+  sheet classification including the documented overlap case, row/formula
+  handling, invoice grouping, row-window building, cell-conversion helpers), 9
+  new/updated unit tests for the generalized `llm.py` cascade, 1 new unit test
+  for the `validate_xlsx` fix, 7 new integration tests
+  (`test_spreadsheet_pipeline.py`) against the real compose stack.
+
+### What the human (owner) should verify independently
+- Read `spreadsheet.py`'s `classify_sheet` alongside `labels.COLUMN_SYNONYMS` —
+  the column-shape-not-sheet-name routing rule is this milestone's most
+  interview-relevant design decision, and the documented overlap edge case
+  (a sheet with both an invoice-number column and hours/rate/amount columns)
+  is worth being able to explain confidently.
+- Re-run the live spot-check yourself: upload `data/eval/spreadsheets/ledger.xlsx`,
+  `.xls`, and all three CSV variants through the running API and compare
+  `GET /api/documents/{id}/invoices` against the known fixture values
+  (`INV-52622` / Harborview Caregiving Co / `2453.05`) — this is the evidence
+  this milestone's correctness claims actually rest on, not just green tests.
+- Look at the `document_pages` rows for a real multi-sheet upload directly in
+  Postgres and confirm the `page_number` synthesis scheme makes sense to you —
+  it's a new concept (a "page" that's actually a row-window) this milestone
+  introduced that the other milestones' pages don't need.
+
+### Bugs found during this milestone (see PROGRESS.md "Owner notes" for full detail)
+1. The totals-row detector bailed out the instant the invoice-number column held
+   any text, before checking whether that text was actually a totals label —
+   but a totals row's label (e.g. "Total Due") usually lands in exactly that
+   column. Caught by a unit test once the test fixture was shaped to put the
+   label where it realistically appears, not an unrealistically "clean" blank
+   invoice-number cell.
+2. `validate_xlsx` passed a `{uuid}.part` temp-file path straight to
+   `openpyxl.load_workbook`, which rejects an unrecognized filename suffix
+   before even looking at content — every real XLSX upload through the live
+   API was marked `CORRUPTED` regardless of actual validity. Caught during this
+   milestone's own live spot-check, not a unit test (the unit test suite never
+   exercised a `.part`-suffixed path at all until one was added specifically to
+   catch this).
+3. A real Excel serial date cell crosses the Celery task boundary as its
+   `.isoformat()` string (JSON has no native date type), a shape the existing
+   date parser doesn't recognize — a genuine date cell was silently coming back
+   null end to end. Also caught via the live spot-check, for the same reason as
+   bug 2: no existing unit test called the parsing function with a
+   JSON-round-tripped string the way the real Celery boundary actually does.
+4. (Test-isolation, not application code) `ingest.py`'s duplicate detection is a
+   permanent, global content-hash dedup by design — re-running the new
+   integration suite twice back to back against byte-identical fixture content
+   correctly deduped the second run to `DUPLICATE`, which the test's polling
+   helper didn't treat as terminal, causing a 60-second timeout that looked like
+   a hang. Fixed with per-run-unique fixture content plus a teardown fixture
+   that cleans up this module's own uploads by filename prefix.
+
+### Not done in this milestone (by design)
+A sheet with both an invoice-number column and quantity/unit_price/line_total-
+shaped columns always classifies as `INVOICE_HEADER` (decision log's "first
+branch wins" rule) — a real-world timesheet that happens to also carry a stray
+"Invoice Number" column would be mis-routed, but no real fixture exercises this
+overlap, so it's documented as a known limitation rather than built against
+speculatively. The repeated-invoice-number-as-line-items grouping path is
+implemented and unit-tested but not exercised by any real fixture (every real
+AP-ledger sheet here is one-row-per-invoice). `test_pipeline.py`'s pre-existing
+OCR test has the same test-isolation gap this milestone found and fixed in its
+own new test file — left alone since it's a different milestone's test file,
+noted in PROGRESS.md instead.
