@@ -690,7 +690,7 @@ def process_document(document_id: str) -> None:
     )
 
 
-def wipe_derived_data(session, document: Document) -> None:
+async def wipe_derived_data(session, document: Document) -> None:
     """full=true reprocess: deletes every row this document's own
     pipeline produced (document_pages, extracted_invoices -- cascading
     to invoice_line_items/validation_issues via the DB's own ON DELETE
@@ -698,9 +698,17 @@ def wipe_derived_data(session, document: Document) -> None:
     DELETE /documents/{id}'s existing reliance on cascade), resets
     counters, and leaves the row ready for process_document to treat
     exactly like a fresh upload. Does not touch total_pages/file_kind/
-    storage_path -- the underlying file never changed."""
-    session.execute(delete(DocumentPage).where(DocumentPage.document_id == document.id))
-    session.execute(delete(ExtractedInvoice).where(ExtractedInvoice.document_id == document.id))
+    storage_path -- the underlying file never changed.
+
+    async because its only caller (POST /documents/{id}/reprocess) runs
+    on the async API session -- not a Celery task, which would use a sync
+    SyncSessionLocal session instead. Found live: the first version called
+    session.execute(...) without awaiting it against an AsyncSession,
+    which silently no-ops (the DELETE never actually runs) instead of
+    raising -- caught by an integration test asserting the rows were
+    really gone, not by the missing await itself erroring loudly."""
+    await session.execute(delete(DocumentPage).where(DocumentPage.document_id == document.id))
+    await session.execute(delete(ExtractedInvoice).where(ExtractedInvoice.document_id == document.id))
     document.processed_pages = 0
     document.failed_pages = 0
     document.llm_input_tokens = 0

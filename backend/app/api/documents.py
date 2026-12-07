@@ -183,7 +183,7 @@ async def reprocess_document(
     )
 
     if full:
-        wipe_derived_data(session, document)
+        await wipe_derived_data(session, document)
         await session.commit()
         # Commit before dispatch: the worker reads via a separate sync
         # connection and must not see this row before Postgres does
