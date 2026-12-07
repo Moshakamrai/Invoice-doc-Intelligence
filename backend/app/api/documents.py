@@ -4,7 +4,7 @@ import uuid
 from pathlib import Path
 
 import pymupdf
-from fastapi import APIRouter, Depends, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from redis.asyncio import Redis
 from sqlalchemy import func, select
@@ -26,10 +26,19 @@ from app.schemas import (
 )
 from app.services.ingest import ingest_document
 from app.services.progress import get_snapshot
+from app.services.rate_limit import get_limiter
 from app.services.sse import document_progress_events
 from app.workers.tasks import process_document, reprocess_failed_pages, wipe_derived_data
 
 router = APIRouter(prefix="/api/documents", tags=["documents"], dependencies=[Depends(require_api_key)])
+
+# slowapi's @limiter.limit(...) decorator needs a concrete Limiter at
+# import time (it can't go through FastAPI's Depends chain the way the
+# rest of this app gets its Settings) -- get_limiter() returns the exact
+# same singleton main.py registers as app.state.limiter, confirmed
+# necessary by reading slowapi's own source: the decorator checks limits
+# against whichever Limiter instance it was called on, not app.state.
+_limiter = get_limiter(get_settings())
 
 
 def _not_found(document_id: uuid.UUID) -> HTTPException:
@@ -44,7 +53,9 @@ def _not_found(document_id: uuid.UUID) -> HTTPException:
 
 
 @router.post("/upload", response_model=UploadBatchResponse, status_code=202)
+@_limiter.limit(lambda: get_settings().upload_rate_limit)
 async def upload_documents(
+    request: Request,
     files: list[UploadFile],
     session: AsyncSession = Depends(get_async_session),
     settings: Settings = Depends(get_settings),

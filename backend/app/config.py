@@ -77,6 +77,18 @@ class Settings(BaseSettings):
     # --- Demo data -----------------------------------------------------------------
     seed_demo: bool = True
 
+    # --- Security (SPEC §14) --------------------------------------------------------
+    # Defense-in-depth, not the primary boundary: the Next.js frontend's own
+    # /api/[...path] proxy is the only thing that ever calls this backend from
+    # a browser context, so a real cross-origin attack via a shipped frontend
+    # isn't actually reachable today. Still built and locked down per SPEC's
+    # literal wording, and in case a second frontend/direct API consumer
+    # shows up later. See PROGRESS.md's M10 decisions log.
+    cors_allowed_origin: str = "http://localhost:3000"
+    # slowapi limit-string format ("N/period"), applied to POST /documents/upload
+    # only (SPEC's literal "upload rate limit per key" -- not a blanket API limit).
+    upload_rate_limit: str = "10/minute"
+
     @property
     def api_key_set(self) -> set[str]:
         return {k.strip() for k in self.api_keys.split(",") if k.strip()}

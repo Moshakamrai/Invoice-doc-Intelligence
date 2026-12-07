@@ -11,7 +11,13 @@ import openpyxl
 import pytest
 
 from app.config import Settings
-from app.services.ingest import detect_file_kind, extension_mismatch, validate_by_kind, validate_xlsx
+from app.services.ingest import (
+    detect_file_kind,
+    extension_mismatch,
+    sanitize_filename_for_display,
+    validate_by_kind,
+    validate_xlsx,
+)
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "corrupt"
 settings = Settings(_env_file=None)
@@ -133,3 +139,21 @@ def test_extension_mismatch_detected_when_content_disagrees_with_name():
 
 def test_extension_mismatch_not_flagged_when_consistent():
     assert extension_mismatch("invoice.pdf", "PDF") is False
+
+
+def test_sanitize_filename_strips_html_significant_characters():
+    assert sanitize_filename_for_display("<script>alert(1)</script>.pdf") == "scriptalert(1)/script.pdf"
+
+
+def test_sanitize_filename_strips_control_characters():
+    assert sanitize_filename_for_display("tab\there.pdf") == "tabhere.pdf"
+
+
+def test_sanitize_filename_leaves_normal_filename_unchanged():
+    assert sanitize_filename_for_display("invoice_2026-03-04.pdf") == "invoice_2026-03-04.pdf"
+
+
+def test_sanitize_filename_truncates_overlong_names():
+    long_name = "a" * 300 + ".pdf"
+    result = sanitize_filename_for_display(long_name)
+    assert len(result) == 255

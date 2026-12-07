@@ -251,6 +251,22 @@ async def find_duplicate(session: AsyncSession, sha256: str) -> Document | None:
     return result.scalars().first()
 
 
+_FILENAME_DISPLAY_MAX_LENGTH = 255  # matches Document.filename's VARCHAR(512) headroom
+
+# SPEC §14: "filenames sanitized for display only." Storage itself is
+# content-addressed by sha256 (final_storage_path, below) -- this is purely
+# about what a client that renders the stored filename sees, not a
+# path-traversal fix (there is no path-traversal surface here at all).
+_FILENAME_DISPLAY_UNSAFE_CHARS = str.maketrans(
+    {c: "" for c in "<>&\"'"} | {chr(i): "" for i in range(0x20)}
+)
+
+
+def sanitize_filename_for_display(filename: str) -> str:
+    cleaned = filename.translate(_FILENAME_DISPLAY_UNSAFE_CHARS)
+    return cleaned[:_FILENAME_DISPLAY_MAX_LENGTH]
+
+
 def extension_mismatch(filename: str, file_kind: str) -> bool:
     ext = Path(filename).suffix.lower().lstrip(".")
     expected = {

@@ -4,7 +4,9 @@ import uuid
 from datetime import date, datetime
 from decimal import Decimal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
+
+from app.services.ingest import sanitize_filename_for_display
 
 
 class DocumentUploadResult(BaseModel):
@@ -17,6 +19,11 @@ class DocumentUploadResult(BaseModel):
     status: str
     duplicate_of: uuid.UUID | None = None
     error_reason: str | None = None
+
+    @field_validator("filename")
+    @classmethod
+    def _sanitize_filename(cls, value: str) -> str:
+        return sanitize_filename_for_display(value)
 
 
 class UploadBatchResponse(BaseModel):
@@ -34,6 +41,11 @@ class DocumentListItem(BaseModel):
     status: str
     total_pages: int
     created_at: datetime
+
+    @field_validator("filename")
+    @classmethod
+    def _sanitize_filename(cls, value: str) -> str:
+        return sanitize_filename_for_display(value)
 
 
 class DocumentListResponse(BaseModel):
@@ -68,6 +80,11 @@ class DocumentDetail(BaseModel):
     completed_at: datetime | None
     created_at: datetime
     updated_at: datetime
+
+    @field_validator("filename")
+    @classmethod
+    def _sanitize_filename(cls, value: str) -> str:
+        return sanitize_filename_for_display(value)
 
 
 class ReprocessResponse(BaseModel):
