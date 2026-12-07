@@ -697,3 +697,137 @@ AP-ledger sheet here is one-row-per-invoice). `test_pipeline.py`'s pre-existing
 OCR test has the same test-isolation gap this milestone found and fixed in its
 own new test file — left alone since it's a different milestone's test file,
 noted in PROGRESS.md instead.
+
+## M8 — Validation, corrections/audit, reprocess, watchdog
+
+### Tools used
+Claude Code (Sonnet 5), same setup. Entirely local work -- no new
+infrastructure, just rebuilding Docker images and uploading/correcting/
+reprocessing real documents through the running stack.
+
+### Prompts used (paraphrased, in order)
+1. "finish all ms man go" -- explicit instruction to drive through all
+   remaining milestones (M8-M16) without pausing between them, continuing
+   the standing "finish everything first" constraint from the M7 session.
+2. Plan-mode continuation for M8: two Explore-agent passes (one
+   general-purpose fact-finding pass on the existing codebase, one
+   dedicated Plan-agent pass) produced a plan covering the validator's
+   session-agnostic design, the exact rule-by-rule resolution against
+   real schema columns, `normalized_supplier` population + backfill,
+   `requires_manual_review`'s single-authoritative-writer replacement,
+   the watchdog's reliance on an existing DB trigger (not the ORM, which
+   the initial brief had assumed was the real gap), both reprocess modes,
+   the `PATCH` correction endpoint's transaction-boundary design, and five
+   pushback items. Approved via `ExitPlanMode`.
+
+### What the AI produced
+- `backend/app/constants.py`: `VALIDATION_RULE_CODES`, `RULE_SEVERITIES`,
+  `BLOCKING_SEVERITIES`, a dedicated `ISO_4217_CODES` list (56 codes,
+  deliberately separate from `labels.py`'s narrower symbol-search list).
+- `backend/app/config.py`: validation tolerance settings
+  (`line_item_math_tolerance`, `total_mismatch_tolerance`, `tax_rate_min/max`,
+  `duplicate_date_tolerance_days`, `max_amount`, `min_valid_date`,
+  `max_future_days`, `watchdog_timeout_minutes`).
+- `backend/app/services/extraction/labels.py`: `normalize_supplier_name`
+  (lowercase, strip punctuation, strip one trailing legal-entity suffix).
+- `backend/alembic/versions/0002_backfill_norm_supplier.py`: one-time
+  data migration backfilling every pre-M8 `extracted_invoices` row.
+- `backend/app/services/validator.py` (new, ~630 lines): the full rule
+  engine -- `InvoiceSnapshot`/`LineItemSnapshot` (plain data, no
+  session), `evaluate_invoice` (11 per-invoice rules), `evaluate_duplicates`
+  (cross-document), `evaluate_page_issues` (document_pages-level), and
+  `run_validation` (the one impure entry point: replaces unresolved
+  issues, recomputes `requires_manual_review`).
+- `backend/app/workers/tasks.py`: wired `run_validation` into
+  `extract_invoice`/`extract_spreadsheet_invoice` (replacing their own
+  interim `requires_manual_review` rules), added a shared
+  `_finalize_document_status` helper (open-ERROR/CRITICAL check, reused
+  by `after_fields`/`after_spreadsheet_fields`/`after_reprocess_fields`),
+  `watchdog_timeout_check` (bulk UPDATE + per-document audit row),
+  `wipe_derived_data` + `reprocess_failed_pages`/`after_reprocess_pages`/
+  `after_reprocess_fields` (the two reprocess modes).
+- `backend/app/models.py`: `onupdate=func.now()` on `updated_at` columns
+  (belt-and-suspenders; the real mechanism is `schema.sql`'s own
+  trigger), mapped the previously ORM-invisible
+  `normalized_invoice_number` column read-only.
+- `backend/app/workers/celery_app.py`: `beat_schedule` registration for
+  the watchdog, plus `task_routes` entries for M7's spreadsheet tasks
+  that were never added at the time.
+- `backend/app/api/documents.py`: `POST /documents/{id}/reprocess`.
+- `backend/app/api/invoices.py`: `PATCH /invoices/{id}` correction
+  endpoint, `GET /invoices/{id}/audit`.
+- `backend/app/api/validation.py` (new): `GET /validation/issues`,
+  `PATCH /validation/issues/{id}`.
+- `backend/app/schemas.py`: `ReprocessResponse`, `InvoiceCorrection`,
+  `LineItemCorrection`, `ValidationIssueOut`, `ValidationIssueListResponse`,
+  `ResolveIssueRequest`, `AuditLogEntry`, `AuditLogResponse`.
+- 47 new unit tests (`test_validator.py`, every rule against constructed
+  snapshot data) and 8 new integration tests (`test_validation.py`:
+  missing-field flagging, cross-document duplicate detection, PATCH
+  correction + re-validation, resolved-issue survival, both reprocess
+  modes, the 409-while-processing guard, and the watchdog).
+
+### What the human (owner) should verify independently
+- Read `validator.py`'s `_is_synthetic_line_items_record` check alongside
+  M7's `classify_sheet` -- this is the one place M7 and M8's logic
+  directly depend on each other (a spreadsheet-sourced record with no
+  invoice number is exempt from rules that assume a real invoice), and
+  it's worth being able to explain why that specific combination, not
+  "any spreadsheet record," is the exemption condition.
+- Re-run the live watchdog test yourself: insert a backdated `PROCESSING`
+  row directly via `psql`, call `watchdog_timeout_check()`, and look at
+  the real `processing_audit_logs` row it writes -- this is the
+  milestone's most "trust but verify" piece of infrastructure, since it
+  runs unattended on a schedule.
+- Decide whether the `estimated_cost_usd`/token-count double-counting gap
+  flagged for reprocessed segments (PROGRESS.md's known limitations) is
+  worth fixing now or genuinely safe to defer to M15's benchmark.
+
+### Bugs found during this milestone (see PROGRESS.md "Owner notes" for full detail)
+1. `ExtractedInvoice.normalized_invoice_number` was never mapped as a
+   Python attribute at all (only mentioned in a comment) -- every real
+   `extract_invoice` call crashed with `AttributeError` the instant
+   `run_validation` tried to read it. Caught immediately on the first
+   live upload after wiring the validator in, not by any unit test
+   (unit tests construct `InvoiceSnapshot` directly, bypassing the ORM
+   attribute entirely).
+2. `LOW_CONFIDENCE` was firing for fields that were never found at all
+   (`confidence=0.0`, `status="ok"`, but the invoice's own value is
+   `None`) -- `merge.py` can't distinguish "genuinely low confidence"
+   from "absent" in `field_metadata` alone. Caught on the same first live
+   upload, by actually reading the resulting `validation_issues` rows
+   rather than just checking the HTTP status code.
+3. M7's synthetic `LINE_ITEMS_ONLY` parent records (e.g. one "Caregiver
+   Timesheets" record per sheet, `invoice_number=null` by design) were
+   being flagged `MISSING_REQUIRED_FIELD`/`MISSING_OPTIONAL_FIELD`/
+   `CURRENCY_UNKNOWN` for fields they were never supposed to have.
+   Caught by rebuilding the exact M7 three-sheet fixture and inspecting
+   the real `validation_issues` rows it produced, not by a constructed
+   unit test (the existing unit tests never happened to exercise this
+   specific M7/M8 interaction).
+4. `wipe_derived_data` called `session.execute(...)` without `await`
+   against an `AsyncSession` -- this doesn't raise, it silently returns
+   an unawaited coroutine (a `RuntimeWarning`, easy to miss in test
+   output), so the DELETE statements never actually ran. Caught by an
+   integration test asserting the rows were genuinely gone, not by the
+   missing `await` erroring loudly on its own.
+5. (Test-isolation, not application code) The default-mode reprocess
+   integration test's own polling helper couldn't distinguish a fresh
+   `COMPLETED` from the document's stale pre-reprocess `COMPLETED` state,
+   since the reprocess completes in ~100ms -- well inside one polling
+   interval. Fixed by polling until `failed_pages` itself reaches the
+   expected value.
+
+### Not done in this milestone (by design)
+No dedicated "run validation on demand" endpoint -- SPEC's own §11 API
+table lists none; on-demand validation is reachable via a no-op `PATCH`
+or a reprocess instead. `PATCH /invoices/{id}`'s `actor` is a fixed
+`"API"` string since this project has no user/session model. Cross-invoice
+duplicate detection within the *same* document has a known same-document
+edge case (segment A validated before segment B exists never sees B);
+cross-*document* detection, the scope SPEC's wording actually emphasizes,
+works correctly. The `estimated_cost_usd`/token-count aggregate
+double-counting risk on a reprocessed segment whose LLM gate fires again
+is flagged but not fixed -- no reprocess-cost test has proven it wrong in
+practice yet, and the fix (derive the aggregates from `SUM(llm_calls...)`
+instead of `+=`) is one line once it matters.

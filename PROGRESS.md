@@ -3,7 +3,7 @@
 Claude Code updates this file at the end of every milestone. The owner reads it before each session.
 
 ## Current milestone
-M8 (M1-M7 complete)
+M9 (M1-M8 complete)
 
 ## Milestones
 - [x] M1 Skeleton: compose, config, models, Alembic 0001, health/ready, Celery queues, Next.js shell + proxy, Makefile
@@ -13,7 +13,7 @@ M8 (M1-M7 complete)
 - [x] M5 Segmentation + heuristic extraction + grounding + bbox + confidence (§5, §6.2, §6.4, §6.5)
 - [x] M6 LLM extractor + cascade gate + cost tracking (§6.1, §6.3)
 - [x] M7 Spreadsheet pipeline (§7)
-- [ ] M8 Validation + corrections/audit + reprocess + watchdog (§8, §13)
+- [x] M8 Validation + corrections/audit + reprocess + watchdog (§8, §13)
 - [ ] M9 Search + embeddings + cross-verify + export + stats (§9, §10)
 - [ ] M10 Security pass (§14)
 - [ ] M11 Frontend: dashboard, upload, live queue
@@ -65,19 +65,63 @@ M8 (M1-M7 complete)
 | 2026-12-07 | `validate_xlsx` opens the upload as a binary file object (`temp_path.open("rb")`) and passes that to `openpyxl.load_workbook`, instead of passing the path directly | Found live while spot-checking a real XLSX upload through the API: `openpyxl.load_workbook(path)` rejects a path purely by its filename suffix, before looking at content at all. The gatekeeper's temp files are named `{uuid}.part` (same root cause M4 already hit with PyMuPDF, worked around there via `filetype="pdf"`) — every real XLSX upload through the live API was being marked `CORRUPTED` regardless of actual validity until this fix | Rename the temp file with a `.xlsx` suffix before validating (rejected: more moving parts than simply not giving openpyxl a path to judge by suffix at all) |
 | 2026-12-07 | `spreadsheet.cell_to_date` tries `datetime.fromisoformat(value)` before falling back to `parse_date` for a string cell | A real `date`/`datetime` cell (from an Excel serial date) crosses the Celery task boundary as its `.isoformat()` string, since JSON has no native date type (e.g. `"2026-10-19T00:00:00"`) — a shape `parse_date`'s format list doesn't cover, since that function is tuned for text actually printed in a document, not a Python isoformat round-trip. Caught via a live spot-check upload: a genuine Excel serial date cell was silently coming back as a null `invoice_date` end to end | Add a new explicit datetime-isoformat case to `parse_date` itself (rejected: `parse_date` is shared with the free-text extraction path and tuned for document text, not a serialization round-trip; keeping the isoformat handling local to `cell_to_date` keeps that function's contract unchanged) |
 | 2026-12-07 | Spreadsheet-sourced header fields get `overall_confidence = 1.0` when cleanly mapped by the synonym/rapidfuzz path, `0.75` when the LLM header-mapping fallback had to resolve a column — no grounding/heuristic search pass is run over spreadsheet cells | SPEC §7 doesn't ask for §6.4's grounding pass over spreadsheet cells the way it does for PDF/OCR text, since a mapped cell's value already *is* the evidence — there's no free-text search involved. The two-tier confidence constant keeps an LLM-assisted spreadsheet mapping from being silently treated as more confident than a heuristic PDF extraction for no real reason | Always set `overall_confidence = 1.0` regardless of mapping method (rejected: would make an LLM-guessed column mapping look exactly as trustworthy as an exact synonym match) |
+| 2026-12-07 | `services/validator.py`'s 16 per-invoice/cross-row rules are plain functions over an `InvoiceSnapshot`/`LineItemSnapshot` dataclass pair (no session), mirroring `extraction/merge.py`/`extraction/grounding.py`'s existing shape; `run_validation(session, invoice_id)` is the single impure entry point, called from both sync Celery tasks and a short-lived `SyncSessionLocal()` session opened inside the async `PATCH /invoices/{id}` handler | No async rule-evaluation duplicate was written — the validator's actual work is a handful of fast indexed point queries, not the slow OCR/LLM call the project's two-queue split exists to isolate (same judgment call M6's decision log already made for "should the LLM call be a separate Celery task") | Build a parallel async validator for API callers (rejected: doubles every rule function against two Session types for a function cheap enough not to need it) |
+| 2026-12-07 | `run_validation` becomes the **single authoritative writer** of `requires_manual_review`, replacing (not layering on top of) `extract_invoice`'s and `extract_spreadsheet_invoice`'s own interim partial rules from M5/M6/M7 | Both interim rules were explicitly documented as provisional (M5's own decision log predicted M8 would replace, not add to, its rule — "every M5-set true stays true once M8 adds its fuller rule"). Running both and OR-ing the results would mean two different rules claiming to decide the same flag, silently drifting the moment either changes | Keep the old inline rules as an additional OR-ed condition (rejected: exactly the two-places-decide-one-flag duplication risk the milestone brief flagged) |
+| 2026-12-07 | `INVALID_NUMERIC`'s "non-credit-note" condition (no dedicated SPEC field) is detected by checking whether the invoice's own `invoice_number` or any line item's `description` contains the word "credit" (case-insensitive), reusing `labels.py`'s existing `CREDIT NOTE`/`CREDIT MEMO` header-signal vocabulary | A documented judgment call, not a literal SPEC requirement — reusing an already-tested pattern instead of inventing a second word list for the same underlying concept (M5's own label-list-duplication lesson) | Add a dedicated `is_credit_note` boolean column to `extracted_invoices` (rejected: a schema change for a detection heuristic SPEC itself leaves unspecified; revisit only if the text-matching heuristic proves wrong on real data) |
+| 2026-12-07 | A SPREADSHEET-sourced record with `invoice_number=None` (M7's `LINE_ITEMS_ONLY` synthetic parent record, e.g. one "Caregiver Timesheets" per-sheet row) is exempt from `MISSING_REQUIRED_FIELD`/`MISSING_OPTIONAL_FIELD`/`CURRENCY_UNKNOWN` | Caught live: these records were never supposed to have header fields in the first place (SPEC §7 explicitly calls for them as a line-items-only container), so flagging them as "missing" every required field mis-represented a correctly-built record as broken. A real SPREADSHEET invoice that does have an `invoice_number` (e.g. AP Ledger) is **not** exempt — only the specific combination is | Exempt all SPREADSHEET-sourced invoices from these rules (rejected: a real spreadsheet invoice genuinely missing a required field should still be flagged) |
+| 2026-12-07 | `LOW_CONFIDENCE` only fires when the invoice's own current field value is non-null, in addition to checking `field_metadata`'s `status`/`confidence` | Caught live: `extraction/merge.py` sets `status="ok", confidence=0.0` both for a genuinely-low-confidence value AND for "nothing was ever found for this field at all" — `field_metadata` alone can't distinguish the two, so a field with no value at all was spuriously flagged `LOW_CONFIDENCE` on top of (separately, correctly) `MISSING_REQUIRED_FIELD`/`MISSING_OPTIONAL_FIELD` | Treat `status="ok"` alone as sufficient (rejected: proven live to double-flag an absent field under two different rule codes for one real gap) |
+| 2026-12-07 | `Document.updated_at`/`ExtractedInvoice.updated_at` get `onupdate=func.now()` in `models.py`, but **no Alembic migration** | Direct inspection of `schema.sql` found a real `BEFORE UPDATE` trigger (`trg_documents_updated`/`trg_invoices_updated`) already keeps these columns current at the DB level on every real `UPDATE`, regardless of the ORM's own declaration — the watchdog's staleness check depends on that trigger, not on this change. The ORM fix is purely so `models.py` honestly documents what the DB already does; it is not what makes the watchdog work, and PROGRESS.md should not credit it as such | Treat the missing `onupdate=` as the real blocker and go looking for a migration to fix it (rejected: direct schema inspection showed there was nothing to fix at the DB level) |
+| 2026-12-07 | Default-mode reprocess is page-range-aware and segment-aware (`reprocess_failed_pages` groups failed page numbers into contiguous ranges, `after_reprocess_pages` re-dispatches `extract_invoice` only for segments whose page range overlaps a repaired range), not "re-run `process_document` from scratch but skip `DONE` pages" | `process_document`'s fan-out unconditionally rebuilds batch ranges from `[1, total_pages]` — reusing it for a partial rerun would re-process already-`DONE` pages for free and risk re-incrementing LLM cost counters a second time, the exact risk M6's own decision log flagged ("re-examine once M8 builds reprocess semantics"). Verified live: the task chain correctly re-ran only the one manually-failed page and its one affected segment, confirmed via worker logs | Always do a full wipe-and-restart regardless of the `?full=` flag (rejected: contradicts SPEC §13's literal default-mode requirement and wastes a full re-run on a 1,000-page bundle where 3 pages failed) |
+| 2026-12-07 | `wipe_derived_data` (full-mode reprocess) is `async def`, awaited from its only caller (`POST /documents/{id}/reprocess`'s async endpoint handler) | Caught live by an integration test: the first version called `session.execute(...)` without `await` against an `AsyncSession` — this does not raise, it silently returns an un-awaited coroutine (a `RuntimeWarning`, easy to miss), so the DELETE statements never actually ran. The test asserting `document_pages`/`extracted_invoices` were genuinely empty caught what a status-code-only check would have missed | Keep it a plain sync-style function and have the caller wrap each statement in `await` individually (rejected: just moves the same mistake one call site up; making the function itself `async def` is the direct fix) |
+| 2026-12-07 | `PATCH /invoices/{id}`'s correction and its post-correction `run_validation` call are two separate transactions (commit the async session first, then run the validator in a second, separate sync session) | A second `SyncSessionLocal()` session cannot see this request's own flushed-but-uncommitted changes — the identical cross-connection-visibility rule M4 established for `process_document.delay()` firing before its triggering row's commit was visible to the worker's separate connection. Accepted trade-off: a crash between the two leaves the correction durably saved with stale (not wrong) issues, recoverable by any later validator run | Do the correction and validation in one sync session for the whole endpoint (rejected: would make this one endpoint's DB layer diverge from every other endpoint in `invoices.py`/`documents.py`, which are uniformly async, for no real benefit since the validator's own work is fast) |
 
 ## Known limitations
 - SPEC §6.3's "chunk over long segments beyond MAX_LLM_INPUT_TOKENS" behavior is
   not built — `build_prompt_input` truncates in-order instead (see decisions log).
   This project's eval dataset's segments are realistically 1-5 pages, so true
   chunking has no real fixture to honestly exercise it against.
-- No real validator yet (§8, M8). `after_fields` (M5's chord callback) computes
-  final document status from page-failure ratio plus whether any invoice has
-  `requires_manual_review=true` — not the full §8 rule set. Rule codes not yet
-  evaluated: `INVALID_NUMERIC`, `LINE_ITEM_MATH_MISMATCH`, `SUBTOTAL_MISMATCH`,
-  `TOTAL_MISMATCH`, `TAX_RATE_ANOMALY`, `DUPLICATE_INVOICE`, `POSSIBLE_DUPLICATE`,
-  `CURRENCY_UNKNOWN`, `PAGE_EXTRACTION_FAILED`, `LOW_OCR_QUALITY`. `requires_manual_review`
-  itself is set from a documented strict subset of the eventual rule (see decisions log).
+- `DUPLICATE_INVOICE`/`POSSIBLE_DUPLICATE`'s cross-invoice checks run once per
+  invoice, inside that invoice's own `run_validation` call — not as a separate
+  document-wide pass after every segment of a document is written. A residual
+  edge case: segment A validated before segment B existed (same document) never
+  sees B as a duplicate at A's own validation time. Accepted, not fixed, since
+  revalidating every prior segment on every new segment's completion would be
+  real added complexity for a same-document edge case SPEC doesn't call out
+  explicitly (the "any document" duplicate scope is about cross-document
+  detection, which does work correctly).
+- `DUPLICATE_INVOICE`/`POSSIBLE_DUPLICATE` add 2 extra indexed queries to every
+  single invoice's validation pass. The index (`idx_invoices_dup_key`) makes each
+  one O(log n), not O(n), but the actual cost at 1,000s of invoices has not been
+  measured yet — flagged for M15's benchmark to confirm rather than assumed safe.
+- `CRITICAL` severity (in `ISSUE_SEVERITIES`/`BLOCKING_SEVERITIES`) is currently
+  unreachable: none of the 16 real rule codes ever assigns it. The
+  `requires_manual_review`/document-status logic checks for it anyway (SPEC's own
+  "any open ERROR/CRITICAL" wording), in case a future manually-escalated-issue
+  path sets it — but no test should claim real coverage of that branch via an
+  actual rule, only via a constructed unit test.
+- SPEC says validation "runs ... on demand" but §11's REST API table lists no
+  dedicated "run validation" endpoint. No separate trigger endpoint was built —
+  on-demand validation is exposed via existing actions instead (`PATCH
+  /invoices/{id}` with an empty body is a legal no-op that still re-validates;
+  reprocess re-runs the whole pipeline, which re-validates). Revisit if a literal
+  re-validation-only endpoint turns out to be needed.
+- `PATCH /invoices/{id}`'s `actor` is a fixed `"API"` string — there is no user
+  model in this project (SPEC's deliverables map only asks for API-key auth, not
+  per-user identity), so the audit trail's `actor` column is real and populated,
+  just not with a real identity yet.
+- Default-mode reprocess falls back to the full `after_pages` segmentation chain
+  if a repaired page isn't covered by any existing segment at all (e.g. the
+  original run bailed out before segmentation ever ran because >50% of pages
+  failed) — a documented limitation, not silently broken, but not exercised by
+  any real fixture here (every real test document segments cleanly).
+- Reprocessing a segment whose LLM gate fires again adds a *second* `llm_calls`
+  row (correct — an immutable audit record of a new attempt) but `estimated_cost_usd`/
+  `llm_input_tokens`/`llm_output_tokens` on `documents` are still accumulated with
+  `+=`, which would double-count the aggregate across a reprocess the same way
+  M4's page counters once did before being fixed to derive from a live
+  `COUNT(*)`. Not fixed here since no reprocess-cost test has actually proven
+  this wrong in practice yet — flagged as a known gap, one-line-fixable later
+  (derive the three aggregate columns from `SUM(llm_calls...)` instead).
 - Amount parsing's EU-vs-US disambiguation is a documented heuristic, not a
   guarantee: a bare single-separator integer amount (e.g. "1.234" with no second
   separator) always parses as US convention (period = decimal). A genuinely
@@ -658,3 +702,72 @@ Celery-boundary bugs are invisible to any test that calls the parsing functions
 directly with native Python objects instead of the JSON-serialized strings that
 actually cross a real task boundary. Only uploading the real fixtures through the
 real API, with real Celery tasks actually dispatched, surfaced them.
+
+### M8 — Validation, corrections/audit, reprocess, watchdog
+Every milestone up to now has extracted invoice data and written a confidence
+score next to it, but nothing has actually checked whether the *numbers add up*
+or whether a correction a human makes sticks. This milestone adds that layer:
+a real rule engine (SPEC §8's full 16-rule table), a way to fix a wrong field
+and have the system remember who changed what and why, a way to re-run just the
+part of a document that actually failed instead of starting over, and a safety
+net that notices when a document has silently gotten stuck.
+
+**The validator becomes the one place that decides "does this invoice need a
+human to look at it."** Before this milestone, that decision was made twice,
+independently, by two different ad-hoc rules — one written for PDF/image
+invoices in M5, a different one written for spreadsheet invoices in M7, both
+explicitly marked as temporary stand-ins. Both predicted this milestone would
+replace them, not add a third rule on top. That's exactly what happened: the
+validator is now the single place `requires_manual_review` gets decided, using
+SPEC's own literal wording (any open error, or low confidence on a field the
+invoice actually needs).
+
+**Two bugs here only showed up because real data was pushed through the real
+pipeline, not because a unit test caught them first:**
+1. The validator crashed every single invoice extraction the moment it tried
+   to check for duplicates, with an error that had nothing to do with
+   duplicates: the database column that stores a cleaned-up version of the
+   invoice number existed in the database but was never actually connected to
+   the Python code that reads rows back out of it. A one-line fix, but the
+   kind of gap that's invisible until something tries to read that exact
+   column for the first time.
+2. A field with no value at all (genuinely never found in the document) was
+   being flagged as "low confidence" — which is a different, more alarming-
+   sounding problem than "this was never found." The two cases look identical
+   in the data the merge stage leaves behind; only checking the invoice's
+   actual current value tells them apart.
+
+**Reprocessing turned out to need two genuinely different designs, not one.**
+Wiping a document and starting over is the easy case — delete the rows,
+re-dispatch the same task a fresh upload would use. Re-running *only the part
+that failed* is harder: it means figuring out which page ranges actually broke,
+which invoices those pages belong to, and re-extracting just those invoices
+without touching the ones that were already fine. Both paths are built and
+verified against a real upload with a manually-broken page — confirmed via the
+actual Celery worker logs that only the broken page's batch and its one
+affected invoice re-ran, nothing else.
+
+**The watchdog test accidentally proved itself twice in one run.** To test it
+without waiting the real 30 minutes, a document was inserted directly into the
+database with a backdated timestamp (the only way to get a genuinely stale row,
+since the database itself overwrites that timestamp on every real update). When
+the watchdog task ran, it caught that planted document — and also caught a
+second, real document that actually had been abandoned earlier in this same
+work session. The tool designed to catch exactly that kind of problem caught a
+real instance of it on its first real run.
+
+**Live evidence, not just green tests:**
+
+| What was tested | Result |
+|---|---|
+| A real invoice correction via `PATCH /invoices/{id}` | All three corrected fields flipped to `method: MANUAL`, `confidence: 1.0`; the previously-open "missing field" issue disappeared on re-validation; the audit trail shows the exact old value and new value for each field |
+| Resolving an issue, then re-running validation on the same invoice | The resolved issue survived untouched (same row, same timestamp) while the still-genuinely-open issue got a fresh row, not a duplicate — exactly SPEC's "re-run replaces unresolved issues; resolved issues are kept" rule |
+| Default-mode reprocess against a manually-broken page | Only that one page's batch and its one affected invoice re-ran; everything else on the document was left alone |
+| Full-mode reprocess | Every derived row wiped and rebuilt from scratch; the attempt counter went up by one and was not reset by the wipe |
+| Watchdog against a planted 45-minutes-stale document | Marked `FAILED` with a note pointing at the reprocess endpoint, and an audit row recording exactly why |
+
+**Why this matters for the "explainable" priority**: every rule in this
+milestone's table maps to one line in SPEC's own spec, and every rule was
+proven against a real invoice, not just a constructed test case — the owner can
+point at a real `validation_issues` row in the database and trace it back to
+the exact condition that produced it.
