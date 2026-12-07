@@ -25,6 +25,14 @@ draw.text((10, 25), 'WARMUP TEXT 123', fill='black'); \
 img.save('/tmp/warmup.png'); \
 RapidOCR()('/tmp/warmup.png')"
 
+# fastembed downloads BAAI/bge-small-en-v1.5's ONNX weights on first use.
+# Warm it up now so the model is baked into this layer instead of being
+# fetched (and requiring network access) on first real request -- same
+# reasoning and shape as the RapidOCR warmup above.
+RUN python -c "\
+from fastembed import TextEmbedding; \
+list(TextEmbedding('BAAI/bge-small-en-v1.5').embed(['warmup text']))"
+
 COPY . .
 
 RUN mkdir -p /data && chown -R app:app /app /data

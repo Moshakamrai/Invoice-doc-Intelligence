@@ -47,6 +47,14 @@ pdfplumber==0.11.11    # line-item table extraction on digital pages, segment-sc
 # --- AI (LLM extraction, M6+) -----------------------------------------------------
 openai==3.65.0   # SDK against any OpenAI-compatible endpoint (Ollama, OpenAI, Gemini, ...)
 
+# --- Embeddings (M9+) --------------------------------------------------------------
+fastembed==0.9.1   # local BAAI/bge-small-en-v1.5, 384-dim, baked into the image at build time
+# No pgvector Python adapter needed: a vector binds cleanly as a plain
+# "[0.1,0.2,...]" string literal cast via ::vector(N) in raw SQL (verified
+# live), without needing pgvector.psycopg's register_vector() connection
+# hook -- simpler, and avoids coupling embeddings.py to the engine's
+# connection-pool lifecycle for one cast.
+
 # --- Dev / test -------------------------------------------------------------------
 pytest==9.2.0
 pytest-asyncio==1.5.0

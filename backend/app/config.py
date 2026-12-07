@@ -38,6 +38,8 @@ class Settings(BaseSettings):
 
     # --- Embeddings ------------------------------------------------------------
     embedding_provider: Literal["local", "openai"] = "local"
+    embedding_model_local: str = "BAAI/bge-small-en-v1.5"
+    embedding_model_openai: str = "text-embedding-3-small"
 
     # --- Pipeline tuning ----------------------------------------------------------
     page_batch_size: int = 20
@@ -65,6 +67,12 @@ class Settings(BaseSettings):
     min_valid_date: date = date(2000, 1, 1)
     max_future_days: int = 30
     watchdog_timeout_minutes: int = 30
+
+    # --- Cross-verification (SPEC §9) -----------------------------------------------
+    # SPEC calls these "optional tolerances" on the request -- these are just
+    # the defaults when a POST /cross-verify body doesn't override them.
+    cross_verify_date_tolerance_days: int = 3
+    cross_verify_total_tolerance: Decimal = Decimal("0.01")
 
     # --- Demo data -----------------------------------------------------------------
     seed_demo: bool = True
