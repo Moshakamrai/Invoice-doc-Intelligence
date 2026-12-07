@@ -46,6 +46,23 @@ celery_app.conf.update(
         # this is a one-line queue reassignment, not an architecture change.
         "extract_invoice": {"queue": QUEUE_CPU},
         "after_fields": {"queue": QUEUE_CPU},
+        "parse_spreadsheet": {"queue": QUEUE_CPU},
+        "extract_spreadsheet_invoice": {"queue": QUEUE_CPU},
+        "after_spreadsheet_fields": {"queue": QUEUE_CPU},
+        "reprocess_failed_pages": {"queue": QUEUE_CPU},
+        "after_reprocess_pages": {"queue": QUEUE_CPU},
+        "after_reprocess_fields": {"queue": QUEUE_CPU},
+        # A cheap periodic DB sweep -- no OCR, no LLM call, cpu is the
+        # natural home (SPEC §1: cpu is the general catch-all queue).
+        "watchdog_timeout_check": {"queue": QUEUE_CPU},
+    },
+    # SPEC §13: watchdog runs every 5 minutes via Celery Beat (worker-cpu's
+    # command already runs with -B, see docker-compose.yml).
+    beat_schedule={
+        "watchdog-timeout-check": {
+            "task": "watchdog_timeout_check",
+            "schedule": 300.0,
+        },
     },
     task_acks_late=True,
     task_reject_on_worker_lost=True,

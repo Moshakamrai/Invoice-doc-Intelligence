@@ -9,7 +9,7 @@ Validation and indexing land in M8-M9.
 import math
 import os
 import uuid
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 import numpy as np
@@ -17,7 +17,7 @@ import pymupdf
 import structlog
 from celery import chord
 from PIL import Image
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.config import get_settings
@@ -1104,3 +1104,43 @@ def after_spreadsheet_fields(_group_results: list[dict], document_id: str) -> No
         session.commit()
 
         progress.finalize(document_id, final_status, batch_id=str(document.batch_id))
+
+
+@celery_app.task(name="watchdog_timeout_check")
+def watchdog_timeout_check() -> dict:
+    """SPEC §13: every 5 minutes (Celery Beat, see celery_app.py), any
+    PROCESSING document with no update for watchdog_timeout_minutes (30
+    by default) is marked FAILED with a retryable reason. One bulk
+    UPDATE, not a per-row Python loop -- a stuck 1,000-document batch
+    should be one statement. Relies on schema.sql's trg_documents_updated
+    trigger keeping updated_at current at the DB level on every real
+    UPDATE to this row (confirmed live: a backdated updated_at set only
+    at INSERT time survives until the row is next touched)."""
+    settings = get_settings()
+    cutoff = datetime.now(UTC) - timedelta(minutes=settings.watchdog_timeout_minutes)
+
+    with SyncSessionLocal() as session:
+        stmt = (
+            update(Document)
+            .where(Document.status == "PROCESSING", Document.updated_at < cutoff)
+            .values(status="FAILED", pipeline_stage="DONE", error_reason="Processing timed out")
+            .returning(Document.id, Document.batch_id)
+        )
+        rows = session.execute(stmt).all()
+        for document_id, _batch_id in rows:
+            session.add(
+                ProcessingAuditLog(
+                    document_id=document_id,
+                    event_type="WATCHDOG_TIMEOUT",
+                    notes=(
+                        f"No update for {settings.watchdog_timeout_minutes}+ minutes; marked FAILED. "
+                        "Retryable via POST /documents/{id}/reprocess."
+                    ),
+                )
+            )
+        session.commit()
+
+        for document_id, batch_id in rows:
+            progress.finalize(str(document_id), "FAILED", batch_id=str(batch_id) if batch_id else None)
+
+    return {"timed_out": len(rows)}
