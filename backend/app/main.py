@@ -8,6 +8,7 @@ from sqlalchemy import text
 from app.api.batches import router as batches_router
 from app.api.documents import router as documents_router
 from app.api.invoices import router as invoices_router
+from app.api.validation import router as validation_router
 from app.config import get_settings
 from app.database import async_engine
 
@@ -49,6 +50,7 @@ def create_app() -> FastAPI:
     app.include_router(documents_router)
     app.include_router(batches_router)
     app.include_router(invoices_router)
+    app.include_router(validation_router)
 
     return app
 
