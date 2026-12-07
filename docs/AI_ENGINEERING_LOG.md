@@ -831,3 +831,114 @@ double-counting risk on a reprocessed segment whose LLM gate fires again
 is flagged but not fixed -- no reprocess-cost test has proven it wrong in
 practice yet, and the fix (derive the aggregates from `SUM(llm_calls...)`
 instead of `+=`) is one line once it matters.
+
+## M9 — Search, embeddings, cross-verify, export, stats
+
+### Tools used
+Claude Code (Sonnet 5), same setup. Entirely local work -- rebuilding
+Docker images, uploading real documents through the running stack,
+direct `psql`/Python REPL calls inside the backend container for live
+verification before trusting any SQL this milestone wrote.
+
+### Prompts used (paraphrased, in order)
+1. "finish all ms man go" -- the same standing "finish everything first"
+   instruction from the M7/M8 sessions, continued into M9 without a new
+   per-milestone prompt.
+2. Plan-mode continuation for M9: a Plan agent was dispatched but lacked
+   file-write tools and returned the plan as text instead of writing it;
+   the plan was transcribed into the real plan file, with several of the
+   agent's most load-bearing technical claims (pgvector/pg_trgm versions,
+   whether `hnsw.iterative_scan` is a real GUC, whether a vector query
+   currently index-scans) independently re-verified live before trusting
+   them. Approved via `ExitPlanMode`.
+
+### What the AI produced
+- `backend/requirements.txt`, `backend/Dockerfile`: pinned
+  `fastembed==0.9.1`, baked `BAAI/bge-small-en-v1.5` into the image at
+  build time via a warmup inference call (same shape as the existing
+  RapidOCR warmup). `pgvector` Python adapter was added then removed
+  after live-testing showed it wasn't needed.
+- `backend/app/config.py`: `embedding_provider`/`embedding_model_local`/
+  `embedding_model_openai`, `cross_verify_date_tolerance_days`/
+  `cross_verify_total_tolerance`.
+- `backend/app/services/embeddings.py` (new): `embed_texts` (local
+  fastembed or OpenAI, batched, empty text -> `None` never a fabricated
+  vector), `index_document` (raw-SQL writes to the unmapped `embedding`
+  column), `embedding_cost_usd`.
+- `backend/app/workers/tasks.py`: `_run_indexing_stage` helper wired into
+  `after_fields`/`after_spreadsheet_fields`/`after_reprocess_fields` as a
+  plain in-process call (mirrors M6's LLM-call precedent), stamping
+  `pipeline_stage` through `VALIDATION`/`INDEXING` for dashboard accuracy.
+- `backend/app/services/cross_verify.py` (new, ~340 lines):
+  `InvoiceSnapshot`/`LineItemSnapshot` dataclasses, `match_invoices`
+  (three ordered passes per SPEC §9), `pair_line_items` (greedy
+  best-first by `token_set_ratio`), `compare_pair`, `determine_match_status`,
+  `run_cross_verification` (the one impure entry point, synchronous per
+  SPEC's own "under 2s" wording).
+- `backend/app/services/search_svc.py` (new): `SearchFilters`,
+  `build_filter_sql`, `rrf_score` (pure function extracted purely for
+  testability), `run_search` (three-CTE RRF fusion: keyword `ts_rank_cd`,
+  semantic pgvector cosine distance, fuzzy pg_trgm on invoice fields for
+  <=5-token queries).
+- `backend/app/services/export.py` (new): `escape_csv_formula_cell`
+  (uniform per-string-cell, not a column allowlist), `rows_to_csv`/
+  `rows_to_json`, `fetch_invoice_export_rows` (reuses `search_svc`'s
+  filter vocabulary).
+- `backend/app/api/search.py`, `backend/app/api/cross_verify.py`,
+  `backend/app/api/stats.py` (all new); `backend/app/api/invoices.py`
+  extended with `GET /invoices/export` (registered before the
+  `{invoice_id}` route so "export" doesn't get parsed as a UUID).
+- `backend/app/schemas.py`: `SearchResultOut`/`SearchResponse`,
+  `CrossVerifyRequest`/`DiscrepancyOut`/`CrossVerifyDetail`/
+  `CrossVerifyListResponse`, `StatsResponse`.
+- `backend/app/main.py`: registered the three new routers.
+- 26 new unit tests (`test_cross_verify.py` including a measured
+  300-vs-300 performance test; `test_search_svc.py` including hand-computed
+  RRF math; `test_export.py`) and 20 new integration tests across four new
+  files (`test_cross_verify_api.py`, `test_search_api.py` including a live
+  `EXPLAIN` HNSW-index-use proof, `test_export_api.py`, `test_stats_api.py`).
+
+### What the human (owner) should verify independently
+- Read the live `EXPLAIN (ANALYZE, BUFFERS)` output captured in
+  PROGRESS.md's M9 known limitations: the semantic ranker Seq Scans at
+  today's row count by the planner's own correct cost-based choice, and
+  only uses `idx_pages_embedding` when forced (`enable_seqscan = off`).
+  Decide whether to re-run this check after M15's 1,000-page bundle
+  exists, where the index should start winning on its own.
+- Read `search_svc.py`'s comment explaining why invoice-level filters are
+  applied after fusion instead of inside every ranker CTE (one deliberate
+  departure from SPEC's literal "filters inside each CTE" wording) and
+  decide whether that trade-off is acceptable or worth a different design.
+- Re-run the cross-verify three-pass ordering test yourself against a
+  real pair of ambiguous invoices (not just the constructed unit-test
+  case) to build confidence in the "stronger match always wins" guarantee.
+
+### Bugs found during this milestone (see PROGRESS.md "Decisions log" for full detail)
+1. `search_svc.py`'s fuzzy-ranker CTE crashed with
+   `CardinalityViolationError` the first time it ran against a real
+   multi-invoice spreadsheet document -- a page can map to several
+   invoice segments (e.g. eight invoices all sourced from "page 1"), and
+   the query had assumed one page maps to at most one invoice. Caught by
+   live-testing against real seeded data, not a synthetic one-invoice-
+   per-page fixture. Fixed by collapsing the fan-out with `GROUP BY`/
+   `MAX()` before ranking, and by picking exactly one representative
+   invoice per page in the final SELECT via a `LATERAL` join instead of
+   letting a plain `LEFT JOIN` multiply result rows.
+2. Two integration tests (`test_export_filters_by_file_kind`, and two
+   cross-verify tests relying on a specific extracted `invoice_number`/
+   `supplier_name`) asserted on values the heuristic extractor was never
+   going to produce from the shared synthetic PDF fixture --
+   `supplier_name` is positional (reads whatever sits at the top of the
+   page), not label-anchored, so it read the fixture's own padding line
+   instead of the intended "Supplier: ..." line. This was a test bug, not
+   an application bug: fixed by PATCHing both fields to a known value
+   before asserting, the same way a real user would correct a wrong
+   supplier name, instead of depending on heuristic extraction.
+3. (Test-isolation, not application code) Two cross-verify integration
+   tests uploaded byte-identical PDFs for the "source" and "target" sides
+   of a match -- which tripped `ingest.py`'s permanent content-hash
+   dedup (the second upload comes back `DUPLICATE`, never reaches a real
+   terminal status), causing a 60-second timeout. Same category of gap
+   `test_validation.py`/`test_spreadsheet_pipeline.py` already needed to
+   work around in earlier milestones; fixed the same way (vary bytes via
+   an extra line of text).
