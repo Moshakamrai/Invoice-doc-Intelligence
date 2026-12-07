@@ -39,6 +39,18 @@ def _created_at() -> Mapped[datetime]:
     return mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 
+def _updated_at() -> Mapped[datetime]:
+    """documents and extracted_invoices both have a BEFORE UPDATE trigger
+    (schema.sql's trg_documents_updated / trg_invoices_updated) that sets
+    this to NOW() at the DB level on every UPDATE, regardless of what the
+    ORM declares -- onupdate=func.now() here is belt-and-suspenders so the
+    ORM layer honestly documents what the DB already does, not the
+    mechanism the watchdog actually depends on."""
+    return mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
 class Document(Base):
     __tablename__ = "documents"
 
@@ -68,7 +80,7 @@ class Document(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = _created_at()
-    updated_at: Mapped[datetime] = _created_at()
+    updated_at: Mapped[datetime] = _updated_at()
 
     pages: Mapped[list["DocumentPage"]] = relationship(
         back_populates="document", cascade="all, delete-orphan"
@@ -146,7 +158,13 @@ class ExtractedInvoice(Base):
     source_page_end: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
     source_sheet: Mapped[str | None] = mapped_column(String(255))
     invoice_number: Mapped[str | None] = mapped_column(String(128))
-    # normalized_invoice_number is a DB-generated column; read-only from the ORM's perspective.
+    # DB-generated (GENERATED ALWAYS AS ... STORED in schema.sql) -- mapped
+    # read-only so the ORM can read it back (validator.py's duplicate-check
+    # needs it) without ever including it in an INSERT/UPDATE itself. Every
+    # real write path uses a raw pg_insert(...).values(...) Core statement
+    # that simply never mentions this column, so there is no risk of the
+    # ORM trying to write a value Postgres computes itself.
+    normalized_invoice_number: Mapped[str | None] = mapped_column(String(128), insert_default=None)
     invoice_date: Mapped[object | None] = mapped_column(Date)
     supplier_name: Mapped[str | None] = mapped_column(String(255))
     normalized_supplier: Mapped[str | None] = mapped_column(String(255))
@@ -163,7 +181,7 @@ class ExtractedInvoice(Base):
     verified_by: Mapped[str | None] = mapped_column(String(128))
     verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = _created_at()
-    updated_at: Mapped[datetime] = _created_at()
+    updated_at: Mapped[datetime] = _updated_at()
 
     document: Mapped["Document"] = relationship(back_populates="invoices")
     line_items: Mapped[list["InvoiceLineItem"]] = relationship(

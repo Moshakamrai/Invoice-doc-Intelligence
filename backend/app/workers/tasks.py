@@ -21,7 +21,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.config import get_settings
-from app.constants import FORMULA_NOT_CALCULATED, REQUIRED_INVOICE_FIELDS
+from app.constants import BLOCKING_SEVERITIES
 from app.database import SyncSessionLocal
 from app.models import (
     Document,
@@ -32,7 +32,7 @@ from app.models import (
     ProcessingAuditLog,
     ValidationIssue,
 )
-from app.services import progress, segmenter, spreadsheet
+from app.services import progress, segmenter, spreadsheet, validator
 from app.services.extraction import grounding, heuristic, labels, llm, merge
 from app.services.router_ocr import route_page
 from app.workers.celery_app import celery_app
@@ -387,16 +387,6 @@ def extract_invoice(document_id: str, start_page: int, end_page: int) -> dict:
                 }
 
         merge_result = merge.merge_fields(heuristic_verified, heuristic_result.field_methods, llm_verified)
-
-        required_present = all(
-            merge_result.fields[name].value is not None for name in REQUIRED_INVOICE_FIELDS
-        )
-        requires_manual_review = (
-            merge_result.overall_confidence < settings.review_confidence_threshold
-            or not required_present
-            or "UNGROUNDED_VALUE" in merge_result.warnings
-            or "FIELD_CONFLICT" in merge_result.warnings
-        )
         extraction_method = _derive_extraction_method(merge_result)
 
         segment_index = start_page - 1
@@ -408,7 +398,10 @@ def extract_invoice(document_id: str, start_page: int, end_page: int) -> dict:
             source_page_end=end_page,
             merge_result=merge_result,
             extraction_method=extraction_method,
-            requires_manual_review=requires_manual_review,
+            # Placeholder -- validator.run_validation below is the single
+            # authoritative writer of this flag (SPEC §8's literal rule),
+            # replacing M5/M6's interim partial computation.
+            requires_manual_review=False,
         )
         llm_extraction = llm_outcome.extraction if llm_outcome is not None else None
         line_items = (
@@ -423,9 +416,14 @@ def extract_invoice(document_id: str, start_page: int, end_page: int) -> dict:
                 session, document=document, invoice_id=invoice_id, outcome=llm_outcome, settings=settings
             )
 
+        outcome = validator.run_validation(session, invoice_id)
         session.commit()
 
-    return {"status": "ok", "segment_index": segment_index, "requires_manual_review": requires_manual_review}
+    return {
+        "status": "ok",
+        "segment_index": segment_index,
+        "requires_manual_review": outcome.requires_manual_review,
+    }
 
 
 def _derive_extraction_method(merge_result: merge.MergeResult) -> str:
@@ -562,12 +560,45 @@ def _replace_line_items(session, *, invoice_id: uuid.UUID, line_items: list) -> 
         )
 
 
+def _document_has_open_blocking_issue(session, document_id) -> bool:
+    """Any open (unresolved) ERROR/CRITICAL ValidationIssue for this
+    document. Not perfectly redundant with any_needs_review: e.g.
+    PAGE_EXTRACTION_FAILED is a document/page-level issue not necessarily
+    tied to the one invoice whose requires_manual_review flag gets
+    checked, so both checks matter (see PROGRESS.md's M8 decisions log)."""
+    return (
+        session.scalar(
+            select(func.count())
+            .select_from(ValidationIssue)
+            .where(
+                ValidationIssue.document_id == document_id,
+                ValidationIssue.severity.in_(BLOCKING_SEVERITIES),
+                ValidationIssue.is_resolved.is_(False),
+            )
+        )
+        > 0
+    )
+
+
+def _finalize_document_status(
+    session, document: Document, *, failure_ratio: float, any_needs_review: bool
+) -> str:
+    """Shared final-status decision for after_fields / after_spreadsheet_fields
+    / after_reprocess_fields -- one place deciding COMPLETED vs
+    NEEDS_REVIEW vs FAILED instead of three copies drifting apart."""
+    has_open_issue = _document_has_open_blocking_issue(session, document.id)
+    if failure_ratio > PAGE_FAILURE_RATIO_FOR_OVERALL_FAILURE:
+        return "FAILED"
+    if any_needs_review or has_open_issue:
+        return "NEEDS_REVIEW"
+    return "COMPLETED"
+
+
 @celery_app.task(name="after_fields")
 def after_fields(_segment_results: list[dict], document_id: str) -> None:
-    """Chord callback after the extract_invoice fan-out. M5 has no
-    validator yet (M8), so the final status combines the existing
-    page-failure-ratio logic with whether any invoice needs review --
-    an honest, documented interim rule (PROGRESS.md "Known limitations")."""
+    """Chord callback after the extract_invoice fan-out. Final status
+    combines the page-failure-ratio with whether any invoice needs review
+    or has an open ERROR/CRITICAL validation issue (SPEC §8)."""
     with SyncSessionLocal() as session:
         document = session.get(Document, uuid.UUID(document_id))
         if document is None:
@@ -586,12 +617,9 @@ def after_fields(_segment_results: list[dict], document_id: str) -> None:
             > 0
         )
 
-        if failure_ratio > PAGE_FAILURE_RATIO_FOR_OVERALL_FAILURE:
-            final_status = "FAILED"
-        elif failed > 0 or any_needs_review:
-            final_status = "NEEDS_REVIEW"
-        else:
-            final_status = "COMPLETED"
+        final_status = _finalize_document_status(
+            session, document, failure_ratio=failure_ratio, any_needs_review=any_needs_review
+        )
 
         document.status = final_status
         document.pipeline_stage = "DONE"
@@ -600,8 +628,7 @@ def after_fields(_segment_results: list[dict], document_id: str) -> None:
                 document_id=document.id,
                 event_type="STAGE_COMPLETED",
                 notes=(
-                    f"Field extraction finished: {failed} pages failed, "
-                    f"any_needs_review={any_needs_review}. Validation lands in M8."
+                    f"Field extraction finished: {failed} pages failed, any_needs_review={any_needs_review}."
                 ),
             )
         )
@@ -937,14 +964,12 @@ def extract_spreadsheet_invoice(document_id: str, work_item: dict) -> dict:
             _spreadsheet_field_from_cells(header_rows, mapping_columns, "total")
         )
 
-        requires_manual_review = bool(work_item["formula_warnings"]) or (
-            invoice_number is not None and total is None
-        )
         overall_confidence = Decimal("0.75") if _used_llm_fallback(work_item) else Decimal("1.0")
 
         field_metadata = {
             "mapped_columns": work_item["mapping_header_text"],
             "used_llm_fallback": _used_llm_fallback(work_item),
+            "formula_warnings": work_item["formula_warnings"],
         }
 
         stmt = pg_insert(ExtractedInvoice).values(
@@ -965,7 +990,9 @@ def extract_spreadsheet_invoice(document_id: str, work_item: dict) -> dict:
             extraction_method="SPREADSHEET",
             overall_confidence=overall_confidence,
             field_metadata=field_metadata,
-            requires_manual_review=requires_manual_review,
+            # Placeholder -- validator.run_validation below is the single
+            # authoritative writer of this flag (SPEC §8's literal rule).
+            requires_manual_review=False,
         )
         stmt = stmt.on_conflict_do_update(
             index_elements=["document_id", "segment_index"],
@@ -998,27 +1025,13 @@ def extract_spreadsheet_invoice(document_id: str, work_item: dict) -> dict:
             mapping_columns=mapping_columns,
         )
 
-        for field_name in work_item["formula_warnings"]:
-            session.add(
-                ValidationIssue(
-                    document_id=document.id,
-                    invoice_id=invoice_id,
-                    rule_code=FORMULA_NOT_CALCULATED,
-                    severity="WARNING",
-                    field_name=field_name,
-                    message=(
-                        f"Field '{field_name}' comes from a formula cell with no cached value "
-                        "(the workbook was saved without Excel recalculating it)."
-                    ),
-                )
-            )
-
+        outcome = validator.run_validation(session, invoice_id)
         session.commit()
 
     return {
         "status": "ok",
         "segment_index": work_item["segment_index"],
-        "requires_manual_review": requires_manual_review,
+        "requires_manual_review": outcome.requires_manual_review,
     }
 
 
@@ -1060,7 +1073,8 @@ def _replace_spreadsheet_line_items(
 def after_spreadsheet_fields(_group_results: list[dict], document_id: str) -> None:
     """Chord callback after the extract_spreadsheet_invoice fan-out.
     Simpler than after_fields: no page-failure-ratio concept for
-    spreadsheets, just whether any invoice needs manual review."""
+    spreadsheets, just whether any invoice needs manual review or has an
+    open ERROR/CRITICAL validation issue."""
     with SyncSessionLocal() as session:
         document = session.get(Document, uuid.UUID(document_id))
         if document is None:
@@ -1075,7 +1089,9 @@ def after_spreadsheet_fields(_group_results: list[dict], document_id: str) -> No
             > 0
         )
 
-        final_status = "NEEDS_REVIEW" if any_needs_review else "COMPLETED"
+        final_status = _finalize_document_status(
+            session, document, failure_ratio=0.0, any_needs_review=any_needs_review
+        )
         document.status = final_status
         document.pipeline_stage = "DONE"
         session.add(

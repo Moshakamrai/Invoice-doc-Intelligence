@@ -268,14 +268,19 @@ async def test_formula_cell_without_cache_produces_null_field_and_warning(client
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
     detail = await _wait_for_terminal_status(client, document_id)
-    assert detail["status"] in ("COMPLETED", "NEEDS_REVIEW")
+    assert detail["status"] == "COMPLETED"
 
     invoices = await _get_invoices(client, document_id)
     assert len(invoices) == 1
     invoice = invoices[0]
     assert invoice["invoice_number"] == invoice_number
     assert invoice["subtotal"] is None  # formula cell, never calculated by openpyxl
-    assert invoice["requires_manual_review"] is True
+    # FORMULA_NOT_CALCULATED is a WARNING per SPEC §8's table, not an
+    # ERROR/CRITICAL -- on its own it does not set requires_manual_review
+    # (that flag now comes from the real validator, M8, not the old
+    # inline "any formula warning" heuristic this test originally
+    # asserted against).
+    assert invoice["requires_manual_review"] is False
 
     async with AsyncSessionLocal() as session:
         result = await session.execute(

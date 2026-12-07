@@ -64,6 +64,7 @@ class InvoiceSnapshot:
     tax: Decimal | None
     total: Decimal | None
     field_metadata: dict
+    extraction_method: str | None
     line_items: list[LineItemSnapshot]
 
 
@@ -96,6 +97,7 @@ def snapshot_from_invoice(invoice: ExtractedInvoice) -> InvoiceSnapshot:
         tax=invoice.tax,
         total=invoice.total,
         field_metadata=invoice.field_metadata or {},
+        extraction_method=invoice.extraction_method,
         line_items=[
             LineItemSnapshot(
                 id=item.id,
@@ -128,7 +130,21 @@ def _quantize_cents(value: Decimal) -> Decimal:
 # --- Per-invoice rules (pure, no DB) -----------------------------------------
 
 
+def _is_synthetic_line_items_record(snapshot: InvoiceSnapshot) -> bool:
+    """A SPREADSHEET-sourced record with no invoice_number is M7's
+    LINE_ITEMS_ONLY synthetic parent (e.g. a timesheet sheet's one
+    per-sheet record created purely so cross-verification has something
+    to anchor its line items to, per SPEC §7's own "so cross-verification
+    works on them too" requirement) -- it was never supposed to have an
+    invoice_number/invoice_date/supplier_name/total in the first place,
+    so MISSING_REQUIRED_FIELD does not apply to it the way it does to a
+    real invoice that is genuinely missing data."""
+    return snapshot.extraction_method == "SPREADSHEET" and snapshot.invoice_number is None
+
+
 def _check_missing_required_field(snapshot: InvoiceSnapshot) -> list[IssueDraft]:
+    if _is_synthetic_line_items_record(snapshot):
+        return []
     issues = []
     for field_name in REQUIRED_INVOICE_FIELDS:
         if getattr(snapshot, field_name) is None:
@@ -147,6 +163,8 @@ _OPTIONAL_FIELDS = ("customer_name", "subtotal", "tax", "currency")
 
 
 def _check_missing_optional_field(snapshot: InvoiceSnapshot) -> list[IssueDraft]:
+    if _is_synthetic_line_items_record(snapshot):
+        return []
     issues = []
     for field_name in _OPTIONAL_FIELDS:
         if getattr(snapshot, field_name) is None:
@@ -336,6 +354,8 @@ def _check_tax_rate_anomaly(snapshot: InvoiceSnapshot, settings: Settings) -> li
 
 
 def _check_currency_unknown(snapshot: InvoiceSnapshot) -> list[IssueDraft]:
+    if _is_synthetic_line_items_record(snapshot):
+        return []
     currency = snapshot.currency
     currency_meta = snapshot.field_metadata.get("currency") or {}
     if currency is None:
@@ -382,8 +402,17 @@ def _check_field_metadata_warnings(snapshot: InvoiceSnapshot, settings: Settings
                 )
             )
         confidence = meta.get("confidence")
+        # merge.py sets status="ok" + confidence=0.0 both when a field is
+        # genuinely low-confidence AND when nothing was ever found for it
+        # at all ("absent, not a rejection") -- field_metadata alone can't
+        # tell those apart, so the invoice's own current field value is
+        # the real signal: a None value has nothing to be "low confidence"
+        # about (that's MISSING_REQUIRED_FIELD/MISSING_OPTIONAL_FIELD's
+        # job, not this rule's).
+        has_value = getattr(snapshot, field_name, None) is not None
         is_low_confidence = (
-            confidence is not None
+            has_value
+            and confidence is not None
             and meta.get("status") == "ok"
             and confidence < settings.review_confidence_threshold
         )
