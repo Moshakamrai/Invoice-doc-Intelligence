@@ -32,7 +32,7 @@ from app.models import (
     ProcessingAuditLog,
     ValidationIssue,
 )
-from app.services import progress, segmenter, spreadsheet, validator
+from app.services import embeddings, progress, segmenter, spreadsheet, validator
 from app.services.extraction import grounding, heuristic, labels, llm, merge
 from app.services.router_ocr import route_page
 from app.workers.celery_app import celery_app
@@ -594,11 +594,70 @@ def _finalize_document_status(
     return "COMPLETED"
 
 
+def _run_indexing_stage(session, document: Document, settings) -> None:
+    """SPEC §2's pipeline_stage sequence names VALIDATION then INDEXING
+    between FIELD_EXTRACTION and DONE. Real per-invoice validation
+    already ran earlier (inside each extract_invoice call, via
+    validator.run_validation) -- the VALIDATION stamp here is a brief,
+    honest transition marker so a dashboard watching pipeline_stage
+    doesn't see that stage silently skipped, not a new processing phase.
+
+    Called as a plain function (not .delay()'d) from after_fields/
+    after_spreadsheet_fields/after_reprocess_fields, mirroring M6's own
+    precedent for the in-process LLM call: the caller can't proceed to
+    finalize until this returns either way, so a second dispatched task
+    would add a queue hop for zero concurrency benefit. Verified live
+    that embedding a 100-page document takes ~1.3s wall time -- fast
+    enough not to threaten "it runs."
+    """
+    document.pipeline_stage = "VALIDATION"
+    session.commit()
+
+    document.pipeline_stage = "INDEXING"
+    session.commit()
+    progress.set_stage(
+        document_id=str(document.id),
+        stage="INDEXING",
+        message="Generating embeddings",
+        batch_id=str(document.batch_id) if document.batch_id else None,
+    )
+
+    result = embeddings.index_document(session, document.id, settings)
+    session.add(
+        ProcessingAuditLog(
+            document_id=document.id,
+            event_type="INDEXING_COMPLETED",
+            notes=(
+                f"Embedded {result['pages_embedded']} pages "
+                f"({result['pages_skipped']} skipped, empty text)."
+            ),
+        )
+    )
+    if settings.embedding_provider == "openai" and result["input_tokens"] > 0:
+        cost_usd = embeddings.embedding_cost_usd(result["input_tokens"], settings)
+        session.add(
+            LlmCall(
+                document_id=document.id,
+                purpose="EMBEDDING",
+                provider="openai",
+                model=settings.embedding_model_openai,
+                input_tokens=result["input_tokens"],
+                output_tokens=0,
+                latency_ms=result["latency_ms"],
+                cost_usd=cost_usd,
+                status="OK",
+            )
+        )
+        document.estimated_cost_usd = (document.estimated_cost_usd or Decimal("0")) + cost_usd
+    session.commit()
+
+
 @celery_app.task(name="after_fields")
 def after_fields(_segment_results: list[dict], document_id: str) -> None:
     """Chord callback after the extract_invoice fan-out. Final status
     combines the page-failure-ratio with whether any invoice needs review
     or has an open ERROR/CRITICAL validation issue (SPEC §8)."""
+    settings = get_settings()
     with SyncSessionLocal() as session:
         document = session.get(Document, uuid.UUID(document_id))
         if document is None:
@@ -616,6 +675,8 @@ def after_fields(_segment_results: list[dict], document_id: str) -> None:
             )
             > 0
         )
+
+        _run_indexing_stage(session, document, settings)
 
         final_status = _finalize_document_status(
             session, document, failure_ratio=failure_ratio, any_needs_review=any_needs_review
@@ -855,6 +916,7 @@ def after_reprocess_fields(_segment_results: list[dict], document_id: str) -> No
     """Chord callback after the reprocess extract_invoice fan-out --
     reuses after_fields's exact final-status decision via the shared
     _finalize_document_status helper."""
+    settings = get_settings()
     with SyncSessionLocal() as session:
         document = session.get(Document, uuid.UUID(document_id))
         if document is None:
@@ -872,6 +934,13 @@ def after_reprocess_fields(_segment_results: list[dict], document_id: str) -> No
             )
             > 0
         )
+
+        # Repaired pages' text changes, so their embeddings need
+        # regenerating too -- re-indexing the whole document is simplest
+        # and correct (index_document re-embeds every page, overwriting
+        # stale vectors for ones that didn't change with an identical
+        # result, which is harmless).
+        _run_indexing_stage(session, document, settings)
 
         final_status = _finalize_document_status(
             session, document, failure_ratio=failure_ratio, any_needs_review=any_needs_review
@@ -1275,6 +1344,7 @@ def after_spreadsheet_fields(_group_results: list[dict], document_id: str) -> No
     Simpler than after_fields: no page-failure-ratio concept for
     spreadsheets, just whether any invoice needs manual review or has an
     open ERROR/CRITICAL validation issue."""
+    settings = get_settings()
     with SyncSessionLocal() as session:
         document = session.get(Document, uuid.UUID(document_id))
         if document is None:
@@ -1288,6 +1358,8 @@ def after_spreadsheet_fields(_group_results: list[dict], document_id: str) -> No
             )
             > 0
         )
+
+        _run_indexing_stage(session, document, settings)
 
         final_status = _finalize_document_status(
             session, document, failure_ratio=0.0, any_needs_review=any_needs_review
