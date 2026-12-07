@@ -10,15 +10,16 @@ for zero measured benefit" precedent.
 """
 
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import require_api_key
+from app.constants import DOCUMENT_STATUSES, FILE_KINDS
 from app.database import AsyncSessionLocal, SyncSessionLocal, get_async_session
 from app.models import Document, ExtractedInvoice, ProcessingAuditLog
 from app.schemas import (
@@ -29,7 +30,9 @@ from app.schemas import (
     InvoiceListResponse,
 )
 from app.services import validator
+from app.services.export import fetch_invoice_export_rows, rows_to_csv, rows_to_json
 from app.services.extraction.labels import normalize_supplier_name
+from app.services.search_svc import SearchFilters
 
 router = APIRouter(tags=["invoices"], dependencies=[Depends(require_api_key)])
 
@@ -83,6 +86,70 @@ async def list_document_invoices(
     )
     invoices = (await session.execute(stmt)).scalars().all()
     return InvoiceListResponse(items=[InvoiceDetail.model_validate(inv) for inv in invoices])
+
+
+@router.get("/api/invoices/export")
+async def export_invoices(
+    format: str = "csv",
+    supplier: str | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    min_total: Decimal | None = None,
+    max_total: Decimal | None = None,
+    status: str | None = None,
+    requires_manual_review: bool | None = None,
+    file_kind: str | None = None,
+    session: AsyncSession = Depends(get_async_session),
+):
+    if format not in ("csv", "json"):
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "INVALID_FORMAT",
+                "message": "format must be 'csv' or 'json'",
+                "details": {"format": format},
+            },
+        )
+    if status is not None and status not in DOCUMENT_STATUSES:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "INVALID_STATUS",
+                "message": f"status must be one of {DOCUMENT_STATUSES}",
+                "details": {"status": status},
+            },
+        )
+    if file_kind is not None and file_kind not in FILE_KINDS:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "INVALID_FILE_KIND",
+                "message": f"file_kind must be one of {FILE_KINDS}",
+                "details": {"file_kind": file_kind},
+            },
+        )
+
+    filters = SearchFilters(
+        supplier=supplier,
+        date_from=date_from,
+        date_to=date_to,
+        min_total=min_total,
+        max_total=max_total,
+        status=status,
+        requires_manual_review=requires_manual_review,
+        file_kind=file_kind,
+    )
+    rows = await fetch_invoice_export_rows(session, filters=filters)
+
+    if format == "json":
+        return rows_to_json(rows)
+
+    csv_body = rows_to_csv(rows)
+    return Response(
+        content=csv_body,
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=invoices_export.csv"},
+    )
 
 
 @router.get("/api/invoices/{invoice_id}", response_model=InvoiceDetail)

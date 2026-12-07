@@ -223,3 +223,73 @@ class AuditLogEntry(BaseModel):
 
 class AuditLogResponse(BaseModel):
     items: list[AuditLogEntry]
+
+
+class SearchResultOut(BaseModel):
+    document_id: uuid.UUID
+    filename: str
+    file_kind: str
+    page_number: int
+    invoice_id: uuid.UUID | None
+    invoice_number: str | None
+    supplier_name: str | None
+    total: Decimal | None
+    score: float
+    ranks: dict[str, int]
+    snippet: str | None
+
+
+class SearchResponse(BaseModel):
+    items: list[SearchResultOut]
+    # SPEC's RRF fusion runs each ranker CTE with its own inner LIMIT
+    # (needed for the HNSW index) -- there's no cheap, natural "total
+    # matches" number without an expensive full scan that would defeat
+    # the entire point of that inner LIMIT. See PROGRESS.md's M9 known
+    # limitations.
+
+
+class CrossVerifyRequest(BaseModel):
+    source_document_id: uuid.UUID
+    target_document_id: uuid.UUID
+    date_tolerance_days: int | None = None
+    total_tolerance: Decimal | None = None
+
+
+class DiscrepancyOut(BaseModel):
+    invoice_number: str | None
+    type: str
+    field: str | None
+    line_order: int | None
+    source_value: str | None
+    target_value: str | None
+    diff: str | None
+    severity: str
+
+
+class CrossVerifyDetail(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    source_document_id: uuid.UUID
+    target_document_id: uuid.UUID
+    match_status: str
+    matched_count: int
+    discrepancy_count: int
+    parameters: dict
+    discrepancy_summary: list[dict]
+    created_at: datetime
+
+
+class CrossVerifyListResponse(BaseModel):
+    items: list[CrossVerifyDetail]
+    total: int
+    limit: int
+    offset: int
+
+
+class StatsResponse(BaseModel):
+    total_documents: int
+    success_rate: float | None
+    needs_review_count: int
+    avg_ms_per_page: float | None
+    total_llm_cost_usd: Decimal
