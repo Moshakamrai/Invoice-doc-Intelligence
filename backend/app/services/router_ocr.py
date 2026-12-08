@@ -13,7 +13,12 @@ import pytesseract
 from PIL import Image
 from rapidocr import RapidOCR
 
-from app.services.layout import WordBox, group_words_into_lines, join_lines_to_text
+from app.services.layout import (
+    PROSE_MAX_HORIZONTAL_GAP_IN_WORD_HEIGHTS,
+    WordBox,
+    group_words_into_lines,
+    join_lines_to_text,
+)
 from app.services.preprocess import preprocess_page
 
 MIN_DIGITAL_CHAR_COUNT = 40
@@ -57,13 +62,21 @@ def text_quality(text: str) -> float:
 
 
 def _group_words_into_lines(words: list[WordBox]) -> str:
-    """Groups words into lines by vertical bbox overlap, sorts lines
-    top-to-bottom and words left-to-right within a line, per SPEC §4.5.
-    Thin wrapper kept for this module's own call sites and existing
-    tests; the actual grouping algorithm lives in services/layout.py so
-    extraction/heuristic.py (M5) can reuse it for line-item table rows
-    without reimplementing the vertical-overlap matching."""
-    return join_lines_to_text(group_words_into_lines(words))
+    """Groups words into lines by vertical bbox overlap and horizontal
+    proximity, sorts lines top-to-bottom and words left-to-right within
+    a line, per SPEC §4.5. Thin wrapper kept for this module's own call
+    sites and existing tests; the actual grouping algorithm lives in
+    services/layout.py so extraction/heuristic.py (M5) can reuse it for
+    line-item table rows (with no horizontal-gap limit -- wide table
+    columns are normal there) without reimplementing the vertical-
+    overlap matching. This module reconstructs prose text, not a table,
+    so a wide horizontal gap here is a real signal of two unrelated
+    page regions (e.g. a two-column invoice header) -- see layout.py's
+    PROSE_MAX_HORIZONTAL_GAP_IN_WORD_HEIGHTS and group_words_into_lines'
+    own docstring."""
+    return join_lines_to_text(
+        group_words_into_lines(words, PROSE_MAX_HORIZONTAL_GAP_IN_WORD_HEIGHTS)
+    )
 
 
 def extract_digital_page(page: pymupdf.Page) -> PageResult | None:

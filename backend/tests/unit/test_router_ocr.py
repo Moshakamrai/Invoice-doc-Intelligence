@@ -44,8 +44,14 @@ def test_quad_to_bbox_handles_unordered_points():
 
 
 def test_group_words_into_lines_orders_top_to_bottom_left_to_right():
+    # Word gap here is realistic ordinary prose spacing (~0.3x word
+    # height, matching real measured gaps -- see layout.py's docstring),
+    # not an arbitrary large gap: this module's own prose-reconstruction
+    # call site now applies a real horizontal-proximity limit (M15:
+    # two-column invoice bleed fix), so an artificially wide gap between
+    # "Hello" and "World" would legitimately split them into two lines.
     words = [
-        WordBox(text="World", bbox=(0.5, 0.0, 0.6, 0.1)),
+        WordBox(text="World", bbox=(0.23, 0.0, 0.33, 0.1)),
         WordBox(text="Hello", bbox=(0.1, 0.0, 0.2, 0.1)),
         WordBox(text="Line2", bbox=(0.1, 0.2, 0.2, 0.3)),
     ]
