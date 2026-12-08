@@ -7,8 +7,11 @@ the full pipeline.
 
 from app.services.extraction.labels import (
     COLUMN_SYNONYMS,
+    CURRENCY_LABELS,
+    DATE_LABEL_FALSE_FRIENDS,
     FOOTER_SIGNAL_LABELS,
     SUBTOTAL_LABELS,
+    TAX_LABEL_FALSE_FRIENDS,
     TAX_LABELS,
     TOTAL_LABELS,
     find_label_match,
@@ -177,3 +180,21 @@ def test_normalize_supplier_name_no_suffix_unchanged_apart_from_case():
 def test_normalize_supplier_name_none_and_empty_return_none():
     assert normalize_supplier_name(None) is None
     assert normalize_supplier_name("") is None
+
+
+def test_currency_labels_includes_currency():
+    assert find_label_match("Currency: USD ($)", CURRENCY_LABELS) == "Currency"
+
+
+def test_tax_label_false_friends_covers_tax_id():
+    # "Tax ID" must normalize to exactly one of TAX_LABEL_FALSE_FRIENDS'
+    # own entries, the same comparison heuristic.py's false-friend guard
+    # performs -- found live against a real invoice (SPEC gap: bare
+    # "Tax" is itself a TAX_LABELS entry and also the first word of this
+    # unrelated phrase).
+    assert normalize_label("Tax ID:") == normalize_label("Tax ID")
+    assert any(normalize_label("Tax ID") == normalize_label(p) for p in TAX_LABEL_FALSE_FRIENDS)
+
+
+def test_date_label_false_friends_covers_due_date():
+    assert any(normalize_label("Due Date") == normalize_label(p) for p in DATE_LABEL_FALSE_FRIENDS)

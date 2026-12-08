@@ -12,16 +12,33 @@ import pdfplumber
 
 from app.services.extraction import labels
 from app.services.extraction.labels import (
+    CURRENCY_LABELS,
+    DATE_LABEL_FALSE_FRIENDS,
     DATE_LABELS,
     INVOICE_NUMBER_LABELS,
     SUBTOTAL_LABELS,
+    TAX_LABEL_FALSE_FRIENDS,
     TAX_LABELS,
     TOTAL_LABELS,
     find_label_match,
     normalize_label,
 )
+from app.services.extraction.parsing import parse_currency, parse_date
 from app.services.extraction.schemas import Field, InvoiceExtraction, LineItemOut
-from app.services.layout import WordBox, group_words_into_lines
+from app.services.layout import PROSE_MAX_HORIZONTAL_GAP_IN_WORD_HEIGHTS, WordBox, group_words_into_lines
+
+# Per-label-list false-friend phrases (SPEC gap found live against a
+# real two-column invoice -- see labels.py's own TAX_LABEL_FALSE_FRIENDS/
+# DATE_LABEL_FALSE_FRIENDS docstrings): a bare generic label word
+# ("Tax", "Date") is also the tail of a real, different, unrelated
+# phrase ("Tax ID", "Due Date"). Keyed by `id()` of the label tuple
+# itself (identity, not equality) since TOTAL_LABELS/SUBTOTAL_LABELS/
+# etc. are each distinct singleton tuples this module always passes by
+# reference -- avoids a second, parallel "which list is this" dispatch.
+_FALSE_FRIENDS_BY_LABEL_LIST: dict[int, tuple[str, ...]] = {
+    id(TAX_LABELS): TAX_LABEL_FALSE_FRIENDS,
+    id(DATE_LABELS): DATE_LABEL_FALSE_FRIENDS,
+}
 
 # method_prior bookkeeping (SPEC §6.5): which search strategy found the
 # value. Stored alongside the raw candidate so merge.py doesn't have to
@@ -119,14 +136,59 @@ def _is_label_continuation(token: WordBox, label_token: WordBox, labels: tuple[s
     return any(normalize_label(label).startswith(combined) for label in labels)
 
 
+_MONTH_NAMES = (
+    "january", "february", "march", "april", "may", "june", "july",
+    "august", "september", "october", "november", "december",
+    "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+)
+# A value span stops extending after this many extra tokens regardless
+# of whether parse_date keeps accepting longer input -- a real date
+# value is at most 3 tokens ("December" "06," "2026"); this is just a
+# safety bound against ever walking into unrelated following text.
+_MAX_DATE_VALUE_EXTRA_TOKENS = 3
+# A bare parenthesized qualifier next to an amount label, e.g. the
+# "(7.00%)" in "Sales Tax (7.00%)  $57.82" -- a rate, not the amount
+# itself. Skipped the same way pure punctuation is already skipped, so
+# the search continues rightward to the real amount token.
+_PAREN_QUALIFIER_RE = re.compile(r"^\(.*\)$")
+
+
+def _extend_date_value_span(
+    first_token: WordBox, same_line_candidates: list[WordBox], start_index: int
+) -> list[WordBox]:
+    """A date rendered in named-month format is naturally 2-3 separate
+    tokens ("December" "06," "2026"), unlike the single-token ISO dates
+    this extractor's own fixtures/eval templates use -- confirmed live:
+    a real invoice's "Invoice Date: December 06, 2026" resolved to just
+    "December" and was then rejected by grounding (the bare month name
+    alone never matches what `parse_date` expects), leaving the field
+    null. Only extends when `first_token` itself looks like the start
+    of a named-month date (so this never fires for an ISO/numeric date,
+    which is already a complete, correct single-token value on its
+    own)."""
+    if normalize_label(first_token.text) not in _MONTH_NAMES:
+        return [first_token]
+    span = [first_token]
+    for candidate in same_line_candidates[start_index + 1 : start_index + 1 + _MAX_DATE_VALUE_EXTRA_TOKENS]:
+        span.append(candidate)
+        joined = " ".join(w.text for w in span)
+        parsed, _ = parse_date(joined, "MDY")  # explicit named-month formats don't consult date_order
+        if parsed is not None:
+            return span
+    return [first_token]
+
+
 def _nearest_value_token(
     label_token: WordBox, words: list[WordBox], labels: tuple[str, ...]
-) -> tuple[WordBox, str] | None:
+) -> tuple[list[WordBox], str] | None:
     """Nearest token to the right on the same line as the label, else the
-    nearest token directly below it (SPEC §6.2). Returns (token, method).
-    Same-line search skips past label-continuation tokens (punctuation,
-    or a second word completing a multi-word label like "Total" + "Due")
-    rather than stopping on them."""
+    nearest token directly below it (SPEC §6.2). Returns (token span,
+    method) -- usually a single token, but extended to multiple tokens
+    for a named-month date value, and skipping over a parenthetical
+    rate qualifier ("(7.00%)") for an amount field. Same-line search
+    skips past label-continuation tokens (punctuation, or a second word
+    completing a multi-word label like "Total" + "Due") rather than
+    stopping on them."""
     same_line_candidates = sorted(
         (
             w
@@ -137,9 +199,16 @@ def _nearest_value_token(
         ),
         key=lambda w: w.bbox[0],
     )
-    for candidate in same_line_candidates:
-        if not _is_label_continuation(candidate, label_token, labels):
-            return candidate, METHOD_LABEL_ANCHORED
+    for i, candidate in enumerate(same_line_candidates):
+        if _is_label_continuation(candidate, label_token, labels):
+            continue
+        if labels in (TAX_LABELS, TOTAL_LABELS, SUBTOTAL_LABELS) and _PAREN_QUALIFIER_RE.match(
+            candidate.text.strip()
+        ):
+            continue
+        if labels is DATE_LABELS:
+            return _extend_date_value_span(candidate, same_line_candidates, i), METHOD_LABEL_ANCHORED
+        return [candidate], METHOD_LABEL_ANCHORED
 
     label_height = label_token.bbox[3] - label_token.bbox[1]
     max_gap = label_height * _BELOW_MAX_GAP_IN_LABEL_HEIGHTS if label_height > 0 else 0.05
@@ -153,7 +222,7 @@ def _nearest_value_token(
     ]
     if below_candidates:
         nearest = min(below_candidates, key=lambda w: w.bbox[1])
-        return nearest, METHOD_POSITIONAL
+        return [nearest], METHOD_POSITIONAL
 
     return None
 
@@ -197,23 +266,35 @@ def _right_neighbor_on_same_line(word: WordBox, words: list[WordBox]) -> WordBox
     return min(right_neighbors, key=lambda w: w.bbox[0])
 
 
-def _is_subtotal_continuation_word(word: WordBox, words: list[WordBox]) -> bool:
-    """True if `word` is the second token of "Sub Total" (SUBTOTAL_LABELS),
-    checked the same way _is_line_item_header_word checks for a column
-    header -- without this, "Total" alone matches TOTAL_LABELS before the
-    search ever reaches the invoice's own "Total"/"Balance Due" line,
-    since "Sub"+"Total" render as two separate tokens and layout_blocks
-    order isn't guaranteed to put the real total label first (verified
-    live: a real generated invoice with "Sub Total" as its subtotal
-    label had its total field grounded against the subtotal's own value
-    instead, rejected by the grounding verifier as UNGROUNDED_VALUE
-    rather than silently wrong -- but the real total then showed as
-    entirely missing)."""
-    prev_word = _left_neighbor_on_same_line(word, words)
-    if prev_word is None:
-        return False
-    phrase = normalize_label(f"{prev_word.text} {word.text}")
-    return any(phrase == normalize_label(label) for label in SUBTOTAL_LABELS)
+def _is_false_friend_continuation_word(
+    word: WordBox, words: list[WordBox], false_friend_phrases: tuple[str, ...]
+) -> bool:
+    """True if `word`, combined with its left OR right neighbor on the
+    same line, forms one of `false_friend_phrases` -- a real, different,
+    unrelated phrase that happens to share this field's own bare label
+    word, either as its tail ("Sub Total" ending in "Total", "Due Date"
+    ending in "Date") or as its head ("Tax ID" starting with "Tax" --
+    the opposite shape, since "Tax" is itself the whole TAX_LABELS
+    entry and "ID" is the qualifier that follows it, not precedes it).
+    Both directions are checked since which side the bare label word
+    falls on isn't consistent across these phrases. Without this, the
+    bare label word matches this field's TOTAL_LABELS/TAX_LABELS/
+    DATE_LABELS entry before the search ever reaches the invoice's own
+    real label line, since layout_blocks order isn't guaranteed to put
+    the real label first (verified live, three separate times: "Sub
+    Total" vs "Total"; "Tax ID" vs "Sales Tax"; "Due Date" vs "Invoice
+    Date" -- each left the real field null end-to-end, not just wrong,
+    since grounding correctly rejects the false match but the real
+    label is then never reached)."""
+    left = _left_neighbor_on_same_line(word, words)
+    right = _right_neighbor_on_same_line(word, words)
+    candidate_phrases = []
+    if left is not None:
+        candidate_phrases.append(normalize_label(f"{left.text} {word.text}"))
+    if right is not None:
+        candidate_phrases.append(normalize_label(f"{word.text} {right.text}"))
+    normalized_false_friends = {normalize_label(label) for label in false_friend_phrases}
+    return any(phrase in normalized_false_friends for phrase in candidate_phrases)
 
 
 def _starts_two_token_label(word: WordBox, words: list[WordBox], target_labels: tuple[str, ...]) -> bool:
@@ -240,10 +321,17 @@ def _find_label_token(words: list[WordBox], labels: tuple[str, ...]) -> WordBox 
     without this, `total` came back null end-to-end for any document
     using that label, since no single token in "Balance Due" matches
     TOTAL_LABELS on its own). Tokens that are part of a line-item table's
-    column header, or the second half of a "Sub Total"-style competing
-    label, are excluded."""
+    column header, the second half of a "Sub Total"-style competing
+    label (TOTAL_LABELS only), or the tail of a known unrelated phrase
+    for this specific label list (TAX_LABEL_FALSE_FRIENDS/
+    DATE_LABEL_FALSE_FRIENDS), are excluded."""
+    false_friends = _FALSE_FRIENDS_BY_LABEL_LIST.get(id(labels), ())
     for word in words:
-        if _is_line_item_header_word(word, words) or _is_subtotal_continuation_word(word, words):
+        if (
+            _is_line_item_header_word(word, words)
+            or (labels is TOTAL_LABELS and _is_false_friend_continuation_word(word, words, SUBTOTAL_LABELS))
+            or (false_friends and _is_false_friend_continuation_word(word, words, false_friends))
+        ):
             continue
         if find_label_match(word.text, labels) is not None or _starts_two_token_label(word, words, labels):
             return word
@@ -251,7 +339,7 @@ def _find_label_token(words: list[WordBox], labels: tuple[str, ...]) -> WordBox 
 
 
 def _extract_labeled_field(
-    pages: list, labels: tuple[str, ...]
+    pages: list, labels: tuple[str, ...], *, date_order: str = "MDY"
 ) -> FieldCandidate:
     for page in pages:
         words = _blocks_to_words(page.layout_blocks or [])
@@ -261,10 +349,55 @@ def _extract_labeled_field(
         found = _nearest_value_token(label_token, words, labels)
         if found is None:
             continue
-        value_token, method = found
-        return FieldCandidate(
-            value=value_token.text, evidence=value_token.text, page=page.page_number, method=method
-        )
+        value_span, method = found
+        evidence_text = " ".join(w.text for w in value_span)
+        value_text = evidence_text
+        if labels is DATE_LABELS:
+            # grounding.py's DATE_FIELDS check compares evidence's own
+            # parsed ISO date against `value` directly -- value must
+            # already be ISO by this point, the same way this dataset's
+            # single-token ISO-formatted date fixtures already are a
+            # no-op through this same parse_date call (confirmed: an
+            # ISO string round-trips to itself). A named-month date
+            # ("December 06, 2026") only becomes grounded if it's
+            # actually converted here; passing the raw printed text
+            # straight through to `value` fails equality against
+            # grounding's own parsed date every time.
+            parsed_date, _ = parse_date(evidence_text, date_order)
+            if parsed_date is not None:
+                value_text = parsed_date.isoformat()
+        return FieldCandidate(value=value_text, evidence=evidence_text, page=page.page_number, method=method)
+    return FieldCandidate(value=None, evidence=None, page=None, method=None)
+
+
+def _extract_currency(pages: list, total: FieldCandidate, dollar_sign_currency: str) -> FieldCandidate:
+    """Resolves currency two ways, label-anchored first: an explicit
+    "Currency: USD ($)" line (CURRENCY_LABELS), reusing the same
+    label/value search every other field uses. If no such label exists
+    anywhere on the page, falls back to inferring currency from the
+    already-extracted total's own evidence (a bare "$" next to an
+    amount, SPEC's documented low-confidence inference path). Verified
+    live: a bare `Field(value=None, ...)` was hardcoded here before --
+    `parse_currency` (parsing.py) already existed, already correctly
+    handled both cases, and was simply never called from the real
+    pipeline; both real test invoices have an explicit "Currency: USD
+    ($)" line this label search now finds directly."""
+    label_candidate = _extract_labeled_field(pages, CURRENCY_LABELS)
+    if label_candidate.evidence is not None:
+        resolved, _ = parse_currency(label_candidate.evidence, dollar_sign_currency)
+        if resolved is not None:
+            return FieldCandidate(
+                value=resolved,
+                evidence=label_candidate.evidence,
+                page=label_candidate.page,
+                method=label_candidate.method,
+            )
+    if total.evidence is not None:
+        resolved, _ = parse_currency(total.evidence, dollar_sign_currency)
+        if resolved is not None:
+            return FieldCandidate(
+                value=resolved, evidence=total.evidence, page=total.page, method=total.method
+            )
     return FieldCandidate(value=None, evidence=None, page=None, method=None)
 
 
@@ -286,28 +419,82 @@ def _extract_supplier_name(pages: list) -> FieldCandidate:
     return FieldCandidate(value=None, evidence=None, page=None, method=None)
 
 
+_CUSTOMER_NAME_ANCHOR_PHRASES = ("bill to", "customer", "for", "client")
+
+
+def _line_x_range(line: list[WordBox]) -> tuple[float, float]:
+    return min(w.bbox[0] for w in line), max(w.bbox[2] for w in line)
+
+
+def _line_overlaps_x_range(line: list[WordBox], x_range: tuple[float, float]) -> bool:
+    line_x1, line_x2 = _line_x_range(line)
+    overlap = min(line_x2, x_range[1]) - max(line_x1, x_range[0])
+    return overlap > 0
+
+
 def _extract_customer_name(pages: list) -> FieldCandidate:
     """Customer name follows a positional anchor phrase ("Bill To",
     "Customer", "For", "Client") but the value itself is unlabeled free
     text, so this is still a positional match, not label_anchored --
-    confidence-wise it's treated the same as supplier (0.80 prior)."""
-    anchor_phrases = ("bill to", "customer", "for", "client")
+    confidence-wise it's treated the same as supplier (0.80 prior).
+
+    Works on word-level layout_blocks (not raw_text's plain lines) so
+    the "next line" search can check that candidate is actually in the
+    same column as the anchor, not merely the next line in top-to-
+    bottom order -- confirmed live against a real two-column invoice
+    (Bill To / Order Summary side by side): once D1's layout.py fix
+    correctly split "BILL TO" and "ORDER SUMMARY" into two separate
+    lines instead of one run-on line, the unrelated neighboring
+    column's own header ("ORDER SUMMARY") became the literal next line
+    after "BILL TO" and was wrongly taken as the customer name."""
     for page in pages:
-        lines = (page.raw_text or "").splitlines()
-        for i, line in enumerate(lines):
-            normalized = normalize_label(line)
-            if any(normalized == phrase or normalized.startswith(phrase + " ") for phrase in anchor_phrases):
-                # Value is either on the same line after the anchor, or the next line.
-                remainder = line.split(":", 1)[1].strip() if ":" in line else ""
+        words = _blocks_to_words(page.layout_blocks or [])
+        if not words:
+            # OCR/non-digital pages or pages with no layout_blocks at all
+            # have no bbox data to column-match against -- fall back to
+            # plain raw_text line order, the only information available.
+            lines_text = (page.raw_text or "").splitlines()
+            for i, line_text in enumerate(lines_text):
+                normalized = normalize_label(line_text)
+                if not any(
+                    normalized == phrase or normalized.startswith(phrase + " ")
+                    for phrase in _CUSTOMER_NAME_ANCHOR_PHRASES
+                ):
+                    continue
+                remainder = line_text.split(":", 1)[1].strip() if ":" in line_text else ""
                 if remainder:
                     return FieldCandidate(
                         value=remainder, evidence=remainder, page=page.page_number, method=METHOD_POSITIONAL
                     )
-                if i + 1 < len(lines) and lines[i + 1].strip():
-                    value = lines[i + 1].strip()
+                if i + 1 < len(lines_text) and lines_text[i + 1].strip():
+                    value = lines_text[i + 1].strip()
                     return FieldCandidate(
                         value=value, evidence=value, page=page.page_number, method=METHOD_POSITIONAL
                     )
+            continue
+
+        lines = group_words_into_lines(words, PROSE_MAX_HORIZONTAL_GAP_IN_WORD_HEIGHTS)
+        for i, line in enumerate(lines):
+            line_text = " ".join(w.text for w in line)
+            normalized = normalize_label(line_text)
+            if not any(
+                normalized == phrase or normalized.startswith(phrase + " ")
+                for phrase in _CUSTOMER_NAME_ANCHOR_PHRASES
+            ):
+                continue
+            remainder = line_text.split(":", 1)[1].strip() if ":" in line_text else ""
+            if remainder:
+                return FieldCandidate(
+                    value=remainder, evidence=remainder, page=page.page_number, method=METHOD_POSITIONAL
+                )
+            anchor_x_range = _line_x_range(line)
+            for candidate_line in lines[i + 1 :]:
+                if not _line_overlaps_x_range(candidate_line, anchor_x_range):
+                    continue
+                value = " ".join(w.text for w in candidate_line)
+                return FieldCandidate(
+                    value=value, evidence=value, page=page.page_number, method=METHOD_POSITIONAL
+                )
     return FieldCandidate(value=None, evidence=None, page=None, method=None)
 
 
@@ -437,16 +624,25 @@ def _ocr_row_to_line_item(
     )
 
 
-def extract(pages: list, pdf_path: str | None) -> HeuristicResult:
+def extract(
+    pages: list,
+    pdf_path: str | None,
+    *,
+    date_order: str = "MDY",
+    dollar_sign_currency: str = "USD",
+) -> HeuristicResult:
     """Runs the heuristic extractor over one invoice segment's pages.
     `pdf_path` is the document's storage path, needed for pdfplumber's
     digital-page table extraction; pages with extraction_tier "OCR" never
-    touch it."""
+    touch it. `date_order`/`dollar_sign_currency` mirror Settings' own
+    fields of the same name -- defaults match Settings' own defaults so
+    existing callers/tests that don't pass them keep today's behavior."""
     invoice_number = _extract_labeled_field(pages, INVOICE_NUMBER_LABELS)
-    invoice_date = _extract_labeled_field(pages, DATE_LABELS)
+    invoice_date = _extract_labeled_field(pages, DATE_LABELS, date_order=date_order)
     total = _extract_labeled_field(pages, TOTAL_LABELS)
     subtotal = _extract_labeled_field(pages, SUBTOTAL_LABELS)
     tax = _extract_labeled_field(pages, TAX_LABELS)
+    currency = _extract_currency(pages, total, dollar_sign_currency)
     supplier_name = _extract_supplier_name(pages)
     customer_name = _extract_customer_name(pages)
 
@@ -464,8 +660,7 @@ def extract(pages: list, pdf_path: str | None) -> HeuristicResult:
         invoice_date=_candidate_to_field(invoice_date),
         supplier_name=_candidate_to_field(supplier_name),
         customer_name=_candidate_to_field(customer_name),
-        # currency is resolved from amount evidence during grounding/merge, not here.
-        currency=Field(value=None, evidence=None, page=None),
+        currency=_candidate_to_field(currency),
         subtotal=_candidate_to_field(subtotal),
         tax=_candidate_to_field(tax),
         total=_candidate_to_field(total),
@@ -476,6 +671,7 @@ def extract(pages: list, pdf_path: str | None) -> HeuristicResult:
         "invoice_date": invoice_date.method,
         "supplier_name": supplier_name.method,
         "customer_name": customer_name.method,
+        "currency": currency.method,
         "subtotal": subtotal.method,
         "tax": tax.method,
         "total": total.method,

@@ -375,7 +375,12 @@ def extract_invoice(document_id: str, start_page: int, end_page: int) -> dict:
         if not pages:
             return {"status": "no_pages"}
 
-        heuristic_result = heuristic.extract(pages, document.storage_path)
+        heuristic_result = heuristic.extract(
+            pages,
+            document.storage_path,
+            date_order=settings.date_order,
+            dollar_sign_currency=settings.dollar_sign_currency,
+        )
 
         heuristic_verified: dict[str, grounding.VerifiedField] = {}
         for field_name in HEADER_FIELD_NAMES:

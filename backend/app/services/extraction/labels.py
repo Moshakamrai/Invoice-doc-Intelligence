@@ -25,11 +25,34 @@ TOTAL_LABELS = ("Total Due", "Grand Total", "Total", "Amount Due", "Balance Due"
 SUBTOTAL_LABELS = ("Subtotal", "Sub Total", "Net Amount")
 TAX_LABELS = ("Tax", "VAT", "Sales Tax", "GST")
 
+# Real-world phrases whose second word is itself a bare TAX_LABELS entry
+# ("Tax") but which name something else entirely ("Tax ID" is a
+# supplier's tax identification number, not a tax amount label).
+# Verified live against a real invoice: "Tax ID: 47-9012834" matched
+# bare "Tax" before "Sales Tax (7.00%)" was reached in token order,
+# so the heuristic extractor anchored on the ID number instead --
+# grounding correctly rejected it (UNGROUNDED_VALUE), but the real tax
+# line was then never reached, leaving `tax` null end to end.
+TAX_LABEL_FALSE_FRIENDS = ("tax id",)
+
 # --- Invoice number labels (from eval/templates: "Invoice #:", "No.", "Reference:", "Invoice No:") ---
 INVOICE_NUMBER_LABELS = ("Invoice Number", "Invoice No", "Invoice #", "Inv #", "No.", "Reference", "Ref")
 
 # --- Date labels (from eval/templates: "Date:", "Issued:", "Billing Date:", "Date Issued:") ---
 DATE_LABELS = ("Invoice Date", "Date of Issue", "Date Issued", "Billing Date", "Issued", "Date")
+
+# Same false-friend problem as TAX_LABEL_FALSE_FRIENDS, for DATE_LABELS:
+# "Due Date" is a real, different field (payment due date), but bare
+# "Date" (DATE_LABELS' own generic fallback entry) matches its second
+# word. Verified live: "Due Date: January 05, 2027" was matched before
+# "Invoice Date: December 06, 2026" was reached in token order, so
+# `invoice_date` resolved to the due date's value -- rejected by
+# grounding once the mismatch surfaced, leaving the field null.
+DATE_LABEL_FALSE_FRIENDS = ("due date",)
+
+# --- Currency label (explicit "Currency: USD" lines some templates use,
+# distinct from inferring currency from a bare "$" next to an amount) ---
+CURRENCY_LABELS = ("Currency",)
 
 # --- Header / document-type signal (SPEC §5: top-25%-of-page header detection) ---
 HEADER_SIGNAL_LABELS = (
