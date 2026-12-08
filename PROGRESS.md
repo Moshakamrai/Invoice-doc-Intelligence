@@ -99,6 +99,8 @@ M14 (M1-M13 complete)
 | 2026-12-08 | Cross-verify's "row click opens both documents at the right page" is implemented as a client-side `invoice_number` -> `source_page_start` lookup (fetching both documents' invoice lists once per run, not per row), not a page number carried on the discrepancy itself | Verified live: a real `discrepancy_summary` entry carries `invoice_number` but no page number at all — `cross_verify.py`'s own comparison (M9) operates on `InvoiceSnapshot` objects that never had page info to begin with. Adding one would be a backend schema change outside this frontend milestone; invoice_number is already how the backend itself matches invoices across documents, so it's a correct, sufficient join key client-side too | Add a page number to `DiscrepancyOut` server-side (rejected: backend scope change; M13 is a pure frontend milestone and the client-side lookup is both correct and sufficient) |
 | 2026-12-08 | The M12 inspector's `DocumentBBoxViewer` gained an `initialPage` prop, read from the page route's own `?page=N` query param via `useSearchParams()` | SPEC explicitly asks for both cross-verify and search results to open the inspector "at the right page," not just the right document — the M12 component hardcoded page 1 with no way to seed a different starting page from outside, confirmed by reading the component before relying on it (same category of "found a real, necessary gap in already-shipped code" as M11's `progress.py` fix) | Have the inspector always start at page 1 and make the user manually navigate (rejected: directly contradicts SPEC's explicit wording for both pages linking into the inspector) |
 | 2026-12-08 | Search result snippet highlighting is a plain client-side substring wrap (`<mark>` around literal query-term matches), not a real text-search-aware highlighter | SPEC asks for "highlighted snippets" without specifying the highlighting algorithm; a literal substring match is simple, correct for the common case, and doesn't require duplicating Postgres's own `ts_rank_cd`/lexeme-matching logic in the browser just to decide what to bold. Documented as a known limitation (won't highlight a word form the keyword ranker matched via stemming but the literal query string doesn't contain) rather than silently claimed as equivalent to the backend's own ranking logic | Reimplement English stemming/lexeme matching client-side to highlight exactly what Postgres's keyword ranker matched (rejected: real complexity for a cosmetic feature, duplicating logic that already lives correctly in the database) |
+| 2026-12-08 | `heuristic.py`'s `_find_label_token` excludes a token that is the second half of a "Sub Total"-style competing label (new `_is_subtotal_continuation_word`), and separately recognizes a label split across two adjacent tokens like "Balance"+"Due" (new `_starts_two_token_label`/`_right_neighbor_on_same_line`) | Building the M14 demo seed surfaced a real bug affecting ~1/3 of all eval-generated invoices system-wide, not just the new seed files: "Sub"+"Total" render as two separate PyMuPDF/pdfplumber tokens, and the lone "Total" token matched `TOTAL_LABELS` before the invoice's own total line was ever reached, nulling `total` end-to-end. Fixing that then exposed a second, broader gap — labels like "Balance Due" that are never a single token at all were simply never found. Both fixed with the same left/right-same-line-neighbor pattern already used for line-item column headers | Special-case "Sub Total" and "Balance Due" as literal strings in `_find_label_token` (rejected: doesn't generalize to any other two-word label the eval dataset's templates might use, and duplicates logic the neighbor-lookup helpers already express generically) |
+| 2026-12-08 | `grounding.py`'s `_value_follows_from_evidence` and `tasks.py`'s `_decimal_or_none` both now parse amount strings via `parse_amount(value)` instead of a bare `Decimal(value)` | Two independent occurrences of the same bug on the same data path: a bare `Decimal("4,817.87")` raises `InvalidOperation` on the thousands-separator comma. In `grounding.py` this was caught by a broad `except Exception: return False, 0.0`, silently rejecting every grounded amount >= 1000. In `tasks.py` this was caught by `except InvalidOperation: return None`, silently nulling `subtotal`/`tax`/`total` and every line item's `quantity`/`unit_price`/`line_total` >= 1000 at the final DB-persist step — even after grounding had already verified the value correctly. Confirmed live: `field_metadata.total` showed `status="ok"` with the right evidence while `extracted_invoices.total` persisted as `NULL` for the same row | Strip commas from `value` inline before calling `Decimal()` at each call site (rejected: `parse_amount` already exists, is already used for `evidence` in the same functions, and correctly handles EU-format amounts too — duplicating a simpler subset of it inline would be the second hand-rolled comma-stripper in the codebase) |
 
 ## Known limitations
 - SPEC §6.3's "chunk over long segments beyond MAX_LLM_INPUT_TOKENS" behavior is
@@ -273,6 +275,21 @@ M14 (M1-M13 complete)
   the literal query string doesn't contain verbatim.
 - No visual/screenshot verification was possible this session for
   `/cross-verify` or `/search` either — same caveat as M11/M12.
+- (M14) `duplicate_of_clean_invoice.pdf` (the demo seed's template-B
+  duplicate fixture) extracts `invoice_number="MedSupply"` and
+  `supplier_name="RECEIPT / INVOICE MedSupply Partners"` — both wrong,
+  a template-B-specific layout issue distinct from the three bugs
+  fixed this milestone (see decisions log). Because `invoice_number` is
+  wrong, `DUPLICATE_INVOICE` never fires against
+  `clean_invoice_medsupply.pdf` the way SPEC §16 item 5 describes. Found
+  while verifying the other fixes; explicitly deferred (owner's call)
+  rather than pulled into this already-widened bug-fixing detour — needs
+  its own investigation into template B's actual rendered layout.
+- CI (`.github/workflows/ci.yml`, M14) has not run on real GitHub
+  Actions infrastructure — no git remote is configured for this repo
+  yet. The workflow's commands mirror `docker-compose.yml`'s own
+  already-tested Alembic/Celery invocations, but the service-container
+  networking and install steps are unverified on an actual runner.
 
 ## Owner notes (plain-language "how it works", one block per milestone)
 
@@ -1145,3 +1162,50 @@ this session, so whether the page actually lands on the right page when a
 link is clicked, and whether the highlighted search terms look right, was
 confirmed through the underlying data and logic, not by watching it happen
 on screen.
+
+### M14 — Demo seed, CI, README draft (in progress)
+Three real, previously-undiscovered bugs on the amount-extraction path
+turned up while building the SPEC §16 demo seed — not hypothetical edge
+cases, but bugs affecting roughly a third of all eval-generated invoices
+system-wide, caught because the demo seed is the first time this project
+built brand-new, real invoice fixtures (rather than reusing already-tested
+ones) since the extraction/grounding layer was built in M5-M6.
+
+**What the demo seed exposed.** The clean "passes every rule" invoice
+SPEC §16 describes used "Sub Total" and "Balance Due" as its label text —
+both multi-word labels split across separate PDF tokens, which the
+heuristic extractor's single-token label matcher had never been tested
+against. Fixing that led straight into a second bug: the same invoice's
+total was a four-figure amount ("6,390.27"), and a bare `Decimal()` call
+on a comma-containing string raises an exception that was being silently
+swallowed in two different places (the grounding verifier and the final
+DB-persist step) — nulling every extracted amount >= 1000, project-wide,
+since whichever of those two fixes landed first in M5/M6's original
+build. All three are fixed, each with its own unit regression test, and
+reverified live: `clean_invoice_medsupply.pdf` now reaches `COMPLETED`
+with zero ERROR-level issues (previously stuck in `NEEDS_REVIEW` with a
+false `MISSING_REQUIRED_FIELD` on `total`), and `invoice_math_error.pdf`
+now correctly surfaces `TOTAL_MISMATCH` instead of the same false
+missing-field error masking the real planted error.
+
+**A fourth bug was found and deliberately left for later.** Verifying the
+above against `duplicate_of_clean_invoice.pdf` (a different generated
+template) surfaced a distinct, unrelated extraction bug in how that
+template's layout confuses the positional supplier/invoice-number search
+— which in turn means `DUPLICATE_INVOICE` never fires for that seed file.
+Given to the owner as an explicit choice rather than silently pulled into
+an already-widened detour; deferred to its own investigation (see Known
+limitations).
+
+**Live evidence:** full unit suite (358 passed across unit+integration,
+3 deselected live-LLM tests) and `make lint` clean after each fix;
+reprocessed the real seeded documents via `POST /reprocess?full=true` and
+confirmed both the document status transitions and the validation-issues
+list matched SPEC's described states, not just that extraction returned
+a non-null value.
+
+**Still open at the end of this session**: the GitHub Actions workflow
+has been written and its YAML validated, but has not run on real GitHub
+infrastructure — no git remote is configured for this repo. `docs/
+test_results.md` and `README.md` were written from real local command
+output (ruff, pytest, tsc, npm build), not fabricated.

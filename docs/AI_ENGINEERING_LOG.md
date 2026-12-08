@@ -1294,3 +1294,155 @@ curl against the real running stack through the frontend's own proxy.
    components implicitly assumed) -- two call sites in the new
    cross-verify and search pages needed a null check before passing the
    value to a `string`-typed setter.
+
+## M14 — Demo seed, CI, README draft
+
+### Tools used
+Claude Code (Sonnet 5). A dedicated host Python venv (`.venv-eval`) was
+created specifically to run `eval/`'s Playwright-based generators
+outside Docker, since Playwright/Chromium is deliberately never part of
+the backend image. Direct Python REPL calls inside the running backend
+container were used repeatedly to isolate the three bugs found this
+milestone (reproducing `_value_follows_from_evidence`'s rejection,
+inspecting `DocumentPage.raw_text`, confirming `field_metadata` vs. the
+persisted DB column diverged).
+
+### Prompts used (paraphrased, in order)
+1. Standing "finish all milestones" instruction carried forward,
+   reaffirmed mid-session with "CARRY ON" / "Continue from where you
+   left off."
+2. Mid-session, unrelated to M14: "yo before you continue, wdf happend
+   to my cdrive, it had over 12 gb of space, stop bloating that, can
+   you check and get some space out?" -- Docker's build cache (8GB,
+   5.9GB reclaimable) was pruned; resumed M14 on "yeah now go ahead and
+   continue your work."
+3. "how long till its done and we can finally test this shit also
+   continue" -- gave an honest remaining-milestone estimate, continued.
+4. Explicit approval via `AskUserQuestion` to run `docker compose down
+   -v` and test fresh-DB seeding behavior for real, rather than assume
+   it works from reading the code.
+5. Explicit approval via `AskUserQuestion` to fix the first bug found
+   (the Sub-Total token collision) immediately rather than defer it,
+   once discovered it affects ~1/3 of all eval-generated invoices
+   system-wide, not just the new demo seed files.
+6. Docker Desktop crashed mid-session; explicit approval via
+   `AskUserQuestion` to try restarting it via PowerShell rather than
+   ask the user to do it manually.
+7. After the Sub-Total fix, verifying against a real seeded document
+   exposed a second bug (the `Decimal(value)` comma-parsing bug in
+   `grounding.py`). Continued fixing it as a direct continuation of
+   the same "fix now" approval, since it was found while verifying the
+   first fix, not a new unrelated detour.
+8. Verifying *that* fix against the real seeded documents found the
+   `total`/`subtotal` columns still null despite `field_metadata`
+   showing correct grounded evidence -- traced to the same comma bug
+   existing a second time, independently, in `tasks.py`'s
+   `_decimal_or_none`. Fixed directly, same reasoning as #7.
+9. Explicit `AskUserQuestion` choice offered once it became clear 3 of
+   the 7 demo seed files use "Balance Due" (a genuine multi-word label
+   split across tokens) as their total label, which the heuristic
+   extractor had never been able to match at all: fix the multi-word
+   matcher now, regenerate the seed files to avoid the label, or defer.
+   User chose to fix the matcher for real.
+10. Explicit `AskUserQuestion` choice offered when verifying *that* fix
+    surfaced a fourth, unrelated bug (a different generated template's
+    layout confusing the positional invoice-number/supplier-name
+    search, breaking duplicate detection for one seed file): fix now,
+    or document and move on. User chose to document and move on,
+    since this is a materially different root cause than the three
+    just fixed and the actual M14 deliverables (CI, README) hadn't
+    been started yet.
+11. Explicit `AskUserQuestion` choice on CI verification: since there
+    is no git remote configured for this repo, push to trigger a real
+    GitHub Actions run, or commit the workflow as locally-reasoned but
+    unverified. User chose to skip the push and flag it as unverified.
+
+### What the AI produced
+- `backend/app/services/extraction/heuristic.py` (modified):
+  `_is_subtotal_continuation_word` (excludes "Total" as a false
+  TOTAL_LABELS match when it's really the second half of "Sub Total"),
+  `_starts_two_token_label`/`_right_neighbor_on_same_line` (recognizes
+  a label split across two adjacent tokens, e.g. "Balance"+"Due", that
+  no single token matches on its own).
+- `backend/app/services/extraction/grounding.py` (modified):
+  `_value_follows_from_evidence`'s amount branch now parses the
+  proposed value via `parse_amount`, not a bare `Decimal()`.
+- `backend/app/workers/tasks.py` (modified): `_decimal_or_none` now
+  parses via `parse_amount` for the same reason, at the final
+  DB-persist step.
+- `backend/tests/unit/test_heuristic.py`,
+  `backend/tests/unit/test_grounding.py`,
+  `backend/tests/unit/test_tasks.py` (new): regression tests for all
+  three fixes, each written against a real document shape confirmed
+  live before the test was written.
+- `eval/generate_demo_seed.py` (new, one-off) + `backend/seed/*.{pdf,
+  png,xlsx}` (new, 7 files): reuses `eval/`'s existing Playwright/
+  Faker/openpyxl generators to produce the 7 SPEC §16-named fixtures,
+  generated once and committed as static binaries.
+- `backend/app/services/seed.py` (new) + `backend/app/main.py`
+  (modified): `seed_demo_data`, wired into a FastAPI `lifespan` hook,
+  reuses the real `ingest_document` + `process_document.delay`
+  sequence (no direct DB inserts) gated on `SEED_DEMO=true` and "no
+  documents exist yet."
+- `.github/workflows/ci.yml` (new): four jobs (lint, backend-unit,
+  backend-integration with real Postgres/Redis service containers and
+  Celery cpu/io workers started as background processes mirroring
+  `docker-compose.yml`'s own commands, frontend-build), JUnit XML +
+  coverage artifacts on every backend job.
+- `backend/pyproject.toml` (modified): registered the `live` pytest
+  marker; `backend/tests/integration/test_llm_extraction.py`
+  (modified): applied it alongside the existing `OLLAMA_LIVE_TEST`
+  skipif.
+- `backend/requirements.txt` (modified): added `pytest-cov==7.1.0`,
+  version confirmed against the real PyPI index.
+- `docs/test_results.md` (new): real local `ruff`/`pytest`/`tsc`/
+  `npm run build` output and timings, not fabricated.
+- `README.md` (new): quickstart, feature overview, stack, Makefile
+  command reference, known-limitations pointer, explicit
+  `<!-- TODO M16 -->` placeholders for screenshots/video/headline
+  metrics.
+
+### What the human (owner) should verify independently
+- Push this branch to a real GitHub remote and confirm all four CI
+  jobs actually pass -- the workflow has only been reasoned about and
+  YAML-validated locally, never run on a real Actions runner.
+- Investigate and fix (or deliberately decline) the fourth bug found
+  but not fixed this milestone: `duplicate_of_clean_invoice.pdf`'s
+  wrong `invoice_number`/`supplier_name` extraction, and the resulting
+  missing `DUPLICATE_INVOICE` issue.
+- Spot-check a few more real eval-dataset invoices beyond the 7 demo
+  seed files to build confidence the three fixed bugs are genuinely
+  gone, not just fixed for the specific label/amount combinations the
+  seed happened to use.
+
+### Bugs found during this milestone
+1. **Sub-Total token collision** (`heuristic.py`): "Sub"+"Total" render
+   as two separate tokens; the lone "Total" token matched
+   `TOTAL_LABELS` before the invoice's own total line was reached,
+   nulling `total` end-to-end. Affects ~1/3 of all eval-generated
+   invoices system-wide (any template using "Sub Total" as its
+   subtotal label), not just the new demo seed files -- confirmed by
+   finding the same pattern in an already-existing real document in
+   the DB.
+2. **Multi-word label never matched** (`heuristic.py`): a label split
+   across two tokens with no single-token match at all (e.g.
+   "Balance"+"Due") was simply never found, regardless of the
+   Sub-Total fix -- a broader version of bug #1's root cause.
+3. **Amount-with-comma parsing, independently duplicated twice**
+   (`grounding.py` and `tasks.py`): a bare `Decimal(value)` raises
+   `InvalidOperation` on any thousands-separator comma. In
+   `grounding.py` this silently rejected every grounded amount >= 1000
+   during verification; in `tasks.py` this silently nulled the same
+   fields a second time at the final DB-persist step, independent of
+   whether grounding had already verified them correctly. Project-wide
+   impact: any invoice with a four-figure-or-larger subtotal/tax/total,
+   or any line item quantity/unit_price/line_total >= 1000, had that
+   field silently nulled since whichever of M5/M6 originally wrote
+   these two functions.
+4. **Not fixed, deferred by owner's explicit choice**:
+   `duplicate_of_clean_invoice.pdf` (template B) extracts a wrong
+   `invoice_number`/`supplier_name` due to that template's layout
+   confusing the positional search -- a different root cause from the
+   three bugs above, breaking `DUPLICATE_INVOICE` detection for that
+   one seed file. Documented in PROGRESS.md's known limitations
+   rather than silently left unexplained.
