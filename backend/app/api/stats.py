@@ -22,11 +22,28 @@ async def get_stats(session: AsyncSession = Depends(get_async_session)):
                 COUNT(*) FILTER (WHERE status = 'NEEDS_REVIEW') AS needs_review_count,
                 AVG(processing_time_ms::float / total_pages)
                     FILTER (WHERE processing_time_ms IS NOT NULL AND total_pages > 0) AS avg_ms_per_page,
-                COALESCE(SUM(estimated_cost_usd), 0) AS total_llm_cost_usd
+                COALESCE(SUM(estimated_cost_usd), 0) AS total_llm_cost_usd,
+                COUNT(*) FILTER (
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM llm_calls WHERE llm_calls.document_id = documents.id
+                    )
+                ) AS documents_resolved_without_llm
             FROM documents
         """)
     )
     row = result.mappings().one()
+
+    llm_totals = (
+        await session.execute(
+            text("""
+                SELECT
+                    COUNT(*) AS total_llm_calls,
+                    COALESCE(SUM(input_tokens), 0) AS total_llm_input_tokens,
+                    COALESCE(SUM(output_tokens), 0) AS total_llm_output_tokens
+                FROM llm_calls
+            """)
+        )
+    ).mappings().one()
 
     success_rate = None
     if row["decided_documents"] > 0:
@@ -38,4 +55,8 @@ async def get_stats(session: AsyncSession = Depends(get_async_session)):
         needs_review_count=row["needs_review_count"],
         avg_ms_per_page=row["avg_ms_per_page"],
         total_llm_cost_usd=row["total_llm_cost_usd"],
+        total_llm_calls=llm_totals["total_llm_calls"],
+        total_llm_input_tokens=llm_totals["total_llm_input_tokens"],
+        total_llm_output_tokens=llm_totals["total_llm_output_tokens"],
+        documents_resolved_without_llm=row["documents_resolved_without_llm"],
     )

@@ -310,3 +310,7 @@ class StatsResponse(BaseModel):
     needs_review_count: int
     avg_ms_per_page: float | None
     total_llm_cost_usd: Decimal
+    total_llm_calls: int
+    total_llm_input_tokens: int
+    total_llm_output_tokens: int
+    documents_resolved_without_llm: int

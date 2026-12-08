@@ -92,6 +92,10 @@ async def test_stats_shape_and_sanity(client):
         "needs_review_count",
         "avg_ms_per_page",
         "total_llm_cost_usd",
+        "total_llm_calls",
+        "total_llm_input_tokens",
+        "total_llm_output_tokens",
+        "documents_resolved_without_llm",
     ):
         assert field in body
 
@@ -100,6 +104,15 @@ async def test_stats_shape_and_sanity(client):
     if body["success_rate"] is not None:
         assert 0.0 <= body["success_rate"] <= 1.0
     assert float(body["total_llm_cost_usd"]) >= 0.0
+    assert body["total_llm_calls"] >= 0
+    assert body["total_llm_input_tokens"] >= 0
+    assert body["total_llm_output_tokens"] >= 0
+    # The one document this test just uploaded is a plain digital invoice
+    # the heuristic stage resolves outright -- it never needs the LLM gate,
+    # so it must count toward documents_resolved_without_llm (M15: proves
+    # the NOT EXISTS subquery actually counts this document, not just that
+    # the field is present and non-negative).
+    assert body["documents_resolved_without_llm"] >= 1
 
 
 async def test_stats_requires_api_key():
