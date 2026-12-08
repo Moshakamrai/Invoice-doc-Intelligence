@@ -40,18 +40,19 @@ export const PIPELINE_STAGES = [
 export type PipelineStage = (typeof PIPELINE_STAGES)[number];
 
 // shadcn Badge variants this project's style registers: default, secondary,
-// destructive, outline. Mapped per status for the live queue / review queue.
+// destructive, outline, success. Mapped per status for the live queue /
+// review queue.
 export const STATUS_BADGE_VARIANT: Record<
   DocumentStatus,
-  "default" | "secondary" | "destructive" | "outline"
+  "default" | "secondary" | "destructive" | "outline" | "success"
 > = {
-  QUEUED: "secondary",
+  QUEUED: "outline",
   PROCESSING: "default",
-  COMPLETED: "default",
-  NEEDS_REVIEW: "outline",
+  COMPLETED: "success",
+  NEEDS_REVIEW: "secondary",
   FAILED: "destructive",
   CORRUPTED: "destructive",
-  DUPLICATE: "secondary",
+  DUPLICATE: "outline",
 };
 
 // Client-side hints only (CLAUDE.md M11 decision D5) -- the gatekeeper

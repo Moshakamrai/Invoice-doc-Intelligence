@@ -20,18 +20,24 @@ export default function Home() {
 
   return (
     <main className="mx-auto flex max-w-6xl flex-col gap-10 p-8">
-      <header className="flex items-center justify-between">
+      <header className="flex flex-wrap items-center justify-between gap-4 rounded-4xl bg-primary px-6 py-4 text-primary-foreground">
         <div>
           <h1 className="text-2xl font-semibold">Document Intelligence System</h1>
-          <p className="text-sm text-muted-foreground">
+          <p className="text-sm text-primary-foreground/70">
             Upload invoices for AI-powered extraction and validation.
           </p>
         </div>
-        <nav className="flex gap-4 text-sm">
-          <Link href="/cross-verify" className="underline">
+        <nav className="flex gap-2 rounded-full bg-primary-foreground/10 p-1 text-sm">
+          <Link
+            href="/cross-verify"
+            className="rounded-full px-4 py-2 font-medium transition-colors hover:bg-primary-foreground/15"
+          >
             Cross-verify
           </Link>
-          <Link href="/search" className="underline">
+          <Link
+            href="/search"
+            className="rounded-full px-4 py-2 font-medium transition-colors hover:bg-primary-foreground/15"
+          >
             Search
           </Link>
         </nav>
@@ -46,13 +52,13 @@ export default function Home() {
         <UploadDropzone onUploaded={handleUploaded} />
       </section>
 
-      <section>
+      <section className="rounded-3xl border border-border bg-card p-6">
         <h2 className="mb-3 text-lg font-medium">Queue</h2>
         <LiveQueueTable progressByDocument={progressByDocument} refreshKey={refreshKey} />
       </section>
 
-      <section>
-        <h2 className="mb-3 text-lg font-medium">Needs review</h2>
+      <section className="rounded-3xl border border-secondary/30 bg-card p-6">
+        <h2 className="mb-3 text-lg font-medium text-secondary">Needs review</h2>
         <ReviewQueue refreshKey={refreshKey} />
       </section>
     </main>

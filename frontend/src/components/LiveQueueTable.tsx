@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { RotateCcw } from "lucide-react";
+import Link from "next/link";
+import { RotateCcw, Search } from "lucide-react";
 import { toast } from "sonner";
 import {
   Table,
@@ -109,7 +110,14 @@ export function LiveQueueTable({ progressByDocument, refreshKey }: LiveQueueTabl
       <TableBody>
         {displayRows.map((row) => (
           <TableRow key={row.id}>
-            <TableCell className="max-w-64 truncate">{row.filename}</TableCell>
+            <TableCell className="max-w-64 truncate">
+              <Link
+                href={`/documents/${row.id}`}
+                className="underline-offset-2 hover:underline hover:text-primary"
+              >
+                {row.filename}
+              </Link>
+            </TableCell>
             <TableCell>
               <Badge variant={STATUS_BADGE_VARIANT[row.status as keyof typeof STATUS_BADGE_VARIANT]}>
                 {row.status}
@@ -130,6 +138,12 @@ export function LiveQueueTable({ progressByDocument, refreshKey }: LiveQueueTabl
                 >
                   <RotateCcw className="size-3.5" />
                   Retry
+                </Button>
+              )}
+              {row.status === "NEEDS_REVIEW" && (
+                <Button size="sm" variant="secondary" render={<Link href={`/documents/${row.id}`} />}>
+                  <Search className="size-3.5" />
+                  Review
                 </Button>
               )}
             </TableCell>

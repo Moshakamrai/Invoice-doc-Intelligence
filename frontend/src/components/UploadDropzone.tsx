@@ -73,8 +73,8 @@ export function UploadDropzone({ onUploaded }: UploadDropzoneProps) {
 
   return (
     <div
-      className={`flex flex-col items-center justify-center gap-3 rounded-xl border-2 border-dashed p-10 text-center transition-colors ${
-        isDragging ? "border-primary bg-primary/5" : "border-border"
+      className={`flex flex-col items-center justify-center gap-3 rounded-3xl border-2 border-dashed p-10 text-center transition-colors ${
+        isDragging ? "border-secondary bg-secondary/5" : "border-border"
       }`}
       onDragOver={(e) => {
         e.preventDefault();
