@@ -124,3 +124,47 @@ class DatasetLabels(BaseModel):
     invoices: list[InvoiceLabel]
     spreadsheet_invoices: list[SpreadsheetInvoiceLabel]
     corrupt_files: list[CorruptFileLabel]
+
+
+class BundleInvoiceLabel(BaseModel):
+    """One invoice's ground truth within the merged 1,000-page bundle PDF
+    (SPEC §17's `--bundle`). Distinct from InvoiceLabel: a bundle invoice
+    has no `relative_path` of its own (it lives at a page range inside
+    the single merged `bundle.pdf`), and needs the page range recorded
+    for segmentation boundary precision/recall -- a dataset InvoiceLabel
+    has no notion of "where in a larger document" since each one is
+    already its own standalone file."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    record_id: str
+    template_id: TemplateId
+    page_start: int  # 1-indexed, inclusive, within bundle.pdf
+    page_end: int  # 1-indexed, inclusive
+    is_scanned: bool
+
+    invoice_number: str | None
+    invoice_date: str | None
+    supplier_name: str | None
+    customer_name: str | None
+    currency: str | None
+    subtotal: Decimal | None
+    tax: Decimal | None
+    total: Decimal | None
+    line_items: list[LineItemLabel]
+    planted_errors: list[PlantedError] = []
+
+
+class BundleLabels(BaseModel):
+    """Ground truth for the full bundle: the merged PDF's invoices (with
+    page ranges, for segmentation scoring) plus the matching ledger's
+    planted discrepancies (for cross-verify recall scoring)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    seed: int
+    total_pages: int
+    blank_pages: list[int]  # 1-indexed page numbers that are deliberately blank
+    invoices: list[BundleInvoiceLabel]
+    ledger_relative_path: str
+    ledger_invoices: list[SpreadsheetInvoiceLabel]

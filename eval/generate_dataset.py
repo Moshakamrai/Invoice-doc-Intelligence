@@ -12,13 +12,13 @@ file is written, per SPEC §17 ("ground truth first").
 
 import argparse
 import random
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 import pymupdf
 from faker import Faker
 
+from eval.bundle import build_bundle
 from eval.corrupt_set import build_corrupt_set
 from eval.degrade import make_scanned_variant
 from eval.invoice_data import GeneratedInvoice, generate_invoice
@@ -218,18 +218,20 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--small", action="store_true", help="generate a reduced set for fast test runs")
     parser.add_argument(
-        "--bundle", action="store_true", help="generate the 1,000-page bundle (M15, not yet built)"
+        "--bundle", action="store_true", help="generate the 1,000-page bundle instead of the dev/test set"
     )
     parser.add_argument("--out", type=Path, default=Path("data/eval"))
     args = parser.parse_args()
 
     if args.bundle:
+        bundle_dir = args.out / "bundle" if args.out == Path("data/eval") else args.out
+        bundle_labels = build_bundle(seed=args.seed, out_dir=bundle_dir, small=args.small)
         print(
-            "--bundle (1,000-page PDF + ledger.xlsx) is not implemented yet; "
-            "it lands in M15 once the ingestion pipeline exists to validate it against.",
-            file=sys.stderr,
+            f"Generated bundle: {bundle_labels.total_pages} pages, "
+            f"{len(bundle_labels.invoices)} invoices, "
+            f"{len(bundle_labels.blank_pages)} blank pages -> {bundle_dir}"
         )
-        raise SystemExit(1)
+        return
 
     dataset = generate_dataset(seed=args.seed, small=args.small, out_dir=args.out)
     print(
