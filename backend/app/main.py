@@ -1,5 +1,8 @@
 """FastAPI application factory."""
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 import structlog
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -17,15 +20,24 @@ from app.api.search import router as search_router
 from app.api.stats import router as stats_router
 from app.api.validation import router as validation_router
 from app.config import get_settings
-from app.database import async_engine
+from app.database import AsyncSessionLocal, async_engine
 from app.services.rate_limit import get_limiter
+from app.services.seed import seed_demo_data
 
 logger = structlog.get_logger()
 
 
+@asynccontextmanager
+async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
+    settings = get_settings()
+    async with AsyncSessionLocal() as session:
+        await seed_demo_data(session, settings)
+    yield
+
+
 def create_app() -> FastAPI:
     settings = get_settings()
-    app = FastAPI(title="Document Intelligence API", version="0.1.0")
+    app = FastAPI(title="Document Intelligence API", version="0.1.0", lifespan=_lifespan)
 
     # SPEC §14: CORS locked to the frontend origin, and a per-API-key
     # upload rate limit (slowapi). Defense-in-depth here, not the primary
