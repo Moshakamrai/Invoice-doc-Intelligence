@@ -5,11 +5,10 @@ grounded, structured data: every extracted field carries its page,
 bounding box, and the exact source text it came from, or it's `null`.
 No value is ever invented.
 
-<!-- TODO M16: screenshots of the dashboard, inspector, cross-verify, and search pages -->
-<!-- TODO M16: short walkthrough video link -->
-<!-- TODO M16: headline accuracy/throughput numbers once the M15 benchmark has run -->
+<!-- TODO: screenshots of the dashboard, inspector, cross-verify, and search pages -->
+<!-- TODO: recorded walkthrough video link (unlisted YouTube / Drive) -->
 
-## Quickstart
+## Quickstart (Docker — recommended)
 
 ```bash
 cp .env.example .env
@@ -19,8 +18,8 @@ docker compose up --build
 That's it. No API key required -- the default `LLM_PROVIDER=none`
 means extraction runs entirely on free, local, deterministic
 heuristics (label-anchored search + grounding verification), with an
-optional LLM cascade stage you can turn on if you have an
-OpenAI-compatible endpoint (including a local Ollama instance).
+optional LLM cascade stage (see "Enabling the LLM stage with Ollama"
+below).
 
 On first boot against an empty database, the backend automatically
 ingests 7 named demo files (SPEC §16) through the real upload pipeline
@@ -31,6 +30,71 @@ to look at:
 
 - **Dashboard:** http://localhost:3000
 - **API docs:** http://localhost:8000/docs
+
+`docker compose up --build` starts 6 services: `postgres`, `redis`,
+`backend` (FastAPI), `worker-cpu` + `worker-io` (Celery), `frontend`
+(Next.js). All have healthchecks; the backend waits for Postgres/Redis
+to be healthy, the frontend waits for the backend.
+
+## Running without Docker (Python + Next.js directly)
+
+Useful for active development/debugging; Docker is still the
+recommended path for just trying the app.
+
+**Backend** (Python 3.12, needs a local Postgres 16 with the `vector`
+and `pg_trgm` extensions, and a local Redis 7):
+
+```bash
+cd backend
+python -m venv .venv && source .venv/bin/activate   # or .venv\Scripts\activate on Windows
+pip install -r requirements.txt
+cp ../.env.example ../.env   # edit DATABASE_URL/DATABASE_URL_SYNC/REDIS_URL to point at your local services
+alembic upgrade head
+uvicorn app.main:app --reload --port 8000
+```
+
+In two more terminals, from `backend/` with the same venv active:
+
+```bash
+celery -A app.workers.celery_app worker -Q cpu -B --concurrency=2 --loglevel=INFO
+celery -A app.workers.celery_app worker -Q io --pool=threads --concurrency=8 --loglevel=INFO
+```
+
+**Frontend** (Node 24):
+
+```bash
+cd frontend
+npm install
+npm run dev   # http://localhost:3000, proxies /api to BACKEND_INTERNAL_URL
+```
+
+## Enabling the LLM stage with Ollama (optional)
+
+The system is fully functional with `LLM_PROVIDER=none`. To turn on
+the second-stage LLM cascade (used only when the heuristic stage's own
+confidence is below `REVIEW_CONFIDENCE_THRESHOLD`):
+
+1. Install [Ollama](https://ollama.com) on the **host machine** (not
+   inside a container) and pull an instruct model, e.g.:
+   ```bash
+   ollama pull qwen2.5:7b-instruct
+   ```
+2. In `.env`, set:
+   ```bash
+   LLM_PROVIDER=ollama
+   LLM_BASE_URL=http://host.docker.internal:11434/v1
+   LLM_MODEL=qwen2.5:7b-instruct
+   ```
+   `host.docker.internal` is how containers reach the host's Ollama
+   server; `docker-compose.yml` already adds the `extra_hosts` entry
+   this needs on both Linux and Windows/Mac.
+3. Restart the backend/workers: `docker compose up -d backend worker-cpu worker-io`
+   (or just the `uvicorn`/`celery` processes if running without Docker).
+
+No API key is required for Ollama. `LLM_API_KEY`/`LLM_PRICE_INPUT_PER_M`/
+`LLM_PRICE_OUTPUT_PER_M` only matter for a real paid endpoint
+(OpenAI/Gemini/any OpenAI-compatible API) — Ollama's own calls always
+cost $0, reported as such in the evaluation report.
 
 ## What it does
 
@@ -56,8 +120,11 @@ to look at:
 - **Scales**: large PDFs are processed as parallel page batches with
   live SSE progress, not one page at a time.
 
-Full behavior spec: [`docs/SPEC.md`](docs/SPEC.md). Prompts used to
-build this: [`docs/AI_ENGINEERING_LOG.md`](docs/AI_ENGINEERING_LOG.md).
+Full behavior spec: [`docs/SPEC.md`](docs/SPEC.md). Architecture
+diagram + database schema: [`docs/architecture.md`](docs/architecture.md).
+AI prompts used by the running app, plus disclosure of AI-assisted
+development: [`docs/AI_PROMPTS_AND_DISCLOSURE.md`](docs/AI_PROMPTS_AND_DISCLOSURE.md)
+(full prompt-by-prompt build log: [`docs/AI_ENGINEERING_LOG.md`](docs/AI_ENGINEERING_LOG.md)).
 
 ## Stack
 
@@ -85,6 +152,9 @@ make benchmark     # run eval against the running stack -> docs/evaluation_repor
 ```
 
 Real local test results (not fabricated): [`docs/test_results.md`](docs/test_results.md).
+Real measured evaluation report (field accuracy, hallucination rate,
+latency, success/failure rate): [`docs/evaluation_report.md`](docs/evaluation_report.md)
+(raw numbers: [`docs/eval_results.json`](docs/eval_results.json)).
 
 ## Known limitations
 
@@ -96,8 +166,15 @@ section. Highlights:
   for; an arbitrary never-seen two-word label split across PDF tokens
   can still be missed. Amounts/dates always fall back to `null` rather
   than a wrong guess when this happens -- see CLAUDE.md priority #2.
-- CI (`.github/workflows/ci.yml`) has not yet run on real GitHub
-  infrastructure; no git remote is configured for this repo yet.
-- The M15 benchmark (1,000-page bundle, measured accuracy/throughput
-  numbers) has not run yet -- the headline metrics placeholders above
-  are intentionally empty rather than invented.
+- CI (`.github/workflows/ci.yml`) is written but has not yet run on
+  real GitHub Actions infrastructure.
+- `docs/evaluation_report.md` was generated against the small eval
+  dataset + a small bundle for fast iteration, not yet the full
+  1,000-page bundle (`make bundle` with no flags) -- the report says so
+  explicitly rather than presenting small-scale numbers as the final,
+  full-scale measurement.
+- The field-accuracy numbers in the evaluation report are honestly
+  low on the held-out test-split templates -- the benchmark exists to
+  measure this truthfully, not to look good; see the report's own
+  failure-analysis section and `PROGRESS.md`'s decisions log for what's
+  been root-caused vs. still open.
