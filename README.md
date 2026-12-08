@@ -5,8 +5,7 @@ grounded, structured data: every extracted field carries its page,
 bounding box, and the exact source text it came from, or it's `null`.
 No value is ever invented.
 
-<!-- TODO: screenshots of the dashboard, inspector, cross-verify, and search pages -->
-<!-- TODO: recorded walkthrough video link (unlisted YouTube / Drive) -->
+
 
 ## Quickstart (Docker — recommended)
 
@@ -178,3 +177,6 @@ section. Highlights:
   measure this truthfully, not to look good; see the report's own
   failure-analysis section and `PROGRESS.md`'s decisions log for what's
   been root-caused vs. still open.
+
+
+  - **Walkthrough Video (End-to-End Demo):** [Watch on Google Drive](https://drive.google.com/drive/folders/1yhiEIhSVEnnzIj37YmTg600jX1K-nAtU?usp=sharing)
