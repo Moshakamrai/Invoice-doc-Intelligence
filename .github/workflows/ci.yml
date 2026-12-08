@@ -97,8 +97,16 @@ jobs:
       DATABASE_URL: postgresql+asyncpg://docintel:docintel@localhost:5432/docintel
       DATABASE_URL_SYNC: postgresql+psycopg://docintel:docintel@localhost:5432/docintel
       REDIS_URL: redis://localhost:6379/0
-      SEED_DEMO: "false"
       LLM_PROVIDER: "none"
+      # SEED_DEMO deliberately left unset here (keeps Settings' own
+      # default, True): no uvicorn process runs in this job (pytest
+      # calls task functions directly, see the comment on the Celery
+      # workers step below), so the demo-seed lifespan hook never fires
+      # regardless -- setting it to "false" here achieved nothing except
+      # silently breaking tests/unit/test_config.py's own "Settings
+      # loads with pure defaults, no env override" tests, which run as
+      # part of this job's full `pytest tests` invocation too (confirmed
+      # live: this is exactly what broke on the first real CI run).
     steps:
       - uses: actions/checkout@v4
 
@@ -108,6 +116,14 @@ jobs:
 
       - name: Install tesseract-ocr (pytesseract's Tier-2 OCR fallback)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr
+
+      # app/services/ingest.py hardcodes /data/uploads as the storage
+      # root -- inside Docker this is the writable, app-owned `appdata`
+      # volume mount; on a bare runner the path doesn't exist at all.
+      # Confirmed live: 50 integration test failures on the first real
+      # CI run, all PermissionError: [Errno 13] Permission denied: '/data'.
+      - name: Create writable /data directory for file storage
+        run: sudo mkdir -p /data && sudo chown "$(whoami)" /data
 
       - name: Install backend dependencies
         working-directory: backend
