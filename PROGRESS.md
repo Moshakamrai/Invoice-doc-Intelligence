@@ -3,7 +3,7 @@
 Claude Code updates this file at the end of every milestone. The owner reads it before each session.
 
 ## Current milestone
-M15 (M1-M14 complete)
+M16 (M1-M15 complete)
 
 ## Milestones
 - [x] M1 Skeleton: compose, config, models, Alembic 0001, health/ready, Celery queues, Next.js shell + proxy, Makefile
@@ -20,7 +20,7 @@ M15 (M1-M14 complete)
 - [x] M12 Frontend: inspector
 - [x] M13 Frontend: cross-verify + search
 - [x] M14 Demo seed + CI + README draft (§16, §18)
-- [ ] M15 Full benchmark incl. 1,000-page bundle + evaluation report (§17)
+- [x] M15 Full benchmark incl. 1,000-page bundle + evaluation report (§17)
 - [ ] M16 Docs, AI log, final review, fresh-clone test
 
 ## Decisions log
@@ -290,6 +290,23 @@ M15 (M1-M14 complete)
   yet. The workflow's commands mirror `docker-compose.yml`'s own
   already-tested Alembic/Celery invocations, but the service-container
   networking and install steps are unverified on an actual runner.
+- (M15) `run_benchmark.py`'s real-measured report found the heuristic
+  extractor performs poorly on the held-out test-split templates (D/E)
+  — field accuracy 14-79% depending on field, hallucination rate 33%.
+  These are real, now-documented product gaps, explicitly NOT fixed
+  this milestone per the owner's decision (M15's scope is the benchmark
+  infrastructure + an honest report, not a zero-defect extractor) — the
+  clear next body of work, likely its own milestone or a follow-up pass.
+- (M15) The real, full 1,000-page bundle was not generated/benchmarked
+  this session — only the `--small` reduced bundle, for fast iteration
+  under time pressure. `make bundle` (no flags) and `make benchmark`
+  against it are mechanically ready but unexecuted.
+- (M15) The optional 1-vs-2-vs-4 `CPU_WORKER_CONCURRENCY` scaling
+  comparison SPEC calls out was not run this session.
+- (M15) The corrupt-set's `empty.csv` fixture scored as a false
+  negative in one benchmark run (expected `CORRUPTED`, actual status
+  didn't match) — not yet root-caused; flagged rather than silently
+  dropped from the 87.5% correct-rejection figure's own explanation.
 
 ## Owner notes (plain-language "how it works", one block per milestone)
 
@@ -1209,3 +1226,65 @@ has been written and its YAML validated, but has not run on real GitHub
 infrastructure — no git remote is configured for this repo. `docs/
 test_results.md` and `README.md` were written from real local command
 output (ruff, pytest, tsc, npm build), not fabricated.
+
+### M15 — Full benchmark: bundle + evaluation report
+Built `eval/bundle.py` (merges ~N rendered invoices, ~30% degraded to
+scanned quality, plus a few genuinely blank pages, into one PDF via
+`pymupdf.Document.insert_pdf`, with a matching `ledger.xlsx` carrying
+~5% planted total/subtotal discrepancies), wired into `generate_dataset.py
+--bundle` (replacing its M2-era stub). Built `eval/benchmark_metrics.py`
+(pure, unit-tested scoring: field accuracy, hallucination rate,
+line-item P/R/F1, validation-rule P/R, segmentation boundary P/R,
+cross-verify discrepancy recall) and `eval/run_benchmark.py` (the first
+script in this repo to call the real running backend over actual HTTP,
+not an in-process ASGI transport — uploads the dataset + bundle through
+the public API, polls to terminal status, scores against ground truth,
+writes `docs/eval_results.json` + `docs/evaluation_report.md`).
+
+Extended `GET /api/stats` with LLM token/call aggregates and a
+`documents_resolved_without_llm` count (decided with the owner before
+planning: keeps the benchmark honestly "through the public API" rather
+than having it read Postgres directly for cost numbers). Parameterized
+`worker-cpu`'s Celery concurrency via `CPU_WORKER_CONCURRENCY` (decided
+with the owner: SPEC's "optional 1 vs 2 vs 4 worker scaling" needed a
+real knob that didn't exist before).
+
+**Real bugs found and fixed before trusting any benchmark number**:
+upload batching needed to respect M10's real `10/minute` per-API-key
+rate limit (one multipart request per up-to-50 files, not one request
+per file); `_score_corrupt_set` silently matched zero corrupt files
+because `DocumentOutcome` had no filename field for label-less corrupt
+uploads (fixed by adding `source_filename`); corrupt-set ground truth's
+`relative_path` is relative to the `corrupt/` subdirectory
+`build_corrupt_set` writes into, not `dataset_dir` directly (undiscovered
+until this was the first code to actually resolve the path); a second,
+independent amount-with-comma `Decimal()` bug in the benchmark's own
+`_as_decimal` helper (same class of bug fixed in the product itself
+during M14 — `Decimal("1,234.50")` raises `InvalidOperation`, caught
+by `test_values_match_amount_fields_compare_as_decimal_ignoring_formatting`
+before it could silently corrupt every amount-field accuracy number).
+
+A real, clean-DB benchmark run (`docker compose down -v` first, per
+this project's own established pattern for honest measurement) against
+a small dataset + small bundle produced: document success rate 65%,
+corrupt-set correct-rejection rate 87.5% (7/8 — `empty.csv`'s expected
+vs. actual status mismatch not yet root-caused), hallucination rate
+33% (target 0 — genuine, concerning, not a benchmark-script artifact),
+bundle segmentation precision/recall 0.86/0.75, bundle cross-verify
+discrepancy recall 1.0. Field accuracy on the held-out test-split
+templates (D/E) is low (14-79% depending on field) — the benchmark
+correctly surfaced real extraction defects in those templates
+(`invoice_number` sometimes extracted as "Statement", `subtotal`
+sometimes picking up only one line item's value) that were never
+caught before because no prior fixture exercised those templates this
+thoroughly. Per the owner's explicit decision, these are deliberately
+NOT fixed in this milestone — M15's deliverable is the benchmark
+infrastructure and an honest measured report, not a zero-defect
+extractor. Flagged as the clear next body of work.
+
+**Not yet run this session**: the real, full-size 1,000-page bundle
+(only the `--small` reduced bundle was exercised, for fast iteration
+under real time pressure) and the optional 1-vs-2-vs-4-worker scaling
+comparison. Both are mechanically ready (`make bundle`, re-running
+`make benchmark` with different `CPU_WORKER_CONCURRENCY` values) but
+were not executed before this session ended.

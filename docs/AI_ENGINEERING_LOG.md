@@ -1446,3 +1446,138 @@ persisted DB column diverged).
    three bugs above, breaking `DUPLICATE_INVOICE` detection for that
    one seed file. Documented in PROGRESS.md's known limitations
    rather than silently left unexplained.
+
+## M15 — Full benchmark: 1,000-page bundle + evaluation report
+
+### Tools used
+Claude Code (Sonnet 5). `.venv-eval` (M14's dedicated host Python venv)
+ran every eval/ script and test this milestone, since `eval/run_benchmark.py`
+needs real HTTP against the live compose stack, not an in-process
+ASGI transport. Direct curl calls and a raw `docker compose exec backend
+python` REPL were used repeatedly to isolate benchmark-script bugs by
+comparing the script's behavior against a known-correct manual request.
+
+### Prompts used (paraphrased, in order)
+1. Standing "finish all milestones" instruction. Entered plan mode for
+   M15 given its size (new bundle generator, new benchmark runner, new
+   metrics module, API schema extension, compose change).
+2. Two `AskUserQuestion` decisions made during planning, before writing
+   any code: (a) extend `GET /api/stats` with LLM token/cost aggregates
+   rather than have the benchmark read Postgres directly for those
+   numbers (kept the benchmark honestly "through the public API" per
+   SPEC's literal wording); (b) parameterize `worker-cpu`'s Celery
+   concurrency via a new `CPU_WORKER_CONCURRENCY` env var (SPEC's
+   "optional 1 vs 2 vs 4 worker scaling" had no real knob to vary
+   before this).
+3. Mid-implementation, after the benchmark script surfaced real,
+   previously-undiscovered extraction defects in the held-out
+   test-split templates (D/E) -- `invoice_number` extracted as
+   "Statement," `subtotal` picking up only one line item's value --
+   `AskUserQuestion` offered finishing the benchmark's own build first
+   vs. pausing to fix the extractor now. Owner chose to finish the
+   benchmark first; these are now a documented, deliberately-deferred
+   finding, not silently fixed mid-milestone or silently ignored.
+4. User interjected mid-session ("can we wrap this up ? like wdf its
+   been 2 days and I still couldn't test this shit") during benchmark-
+   script debugging -- cut further exploratory scope (the real 1,000-
+   page bundle run, the 1/2/4-worker scaling comparison) and moved
+   straight to finishing the milestone to a committed, working state
+   rather than continuing to chase every secondary finding.
+
+### What the AI produced
+- `backend/app/schemas.py` + `backend/app/api/stats.py` (modified):
+  `StatsResponse` gained `total_llm_calls`, `total_llm_input_tokens`,
+  `total_llm_output_tokens`, `documents_resolved_without_llm` (a
+  `NOT EXISTS` subquery against `llm_calls`, not a second full scan).
+- `docker-compose.yml` + `.env.example` (modified): `worker-cpu`'s
+  command now reads `--concurrency=${CPU_WORKER_CONCURRENCY:-2}`.
+- `eval/bundle.py` (new): merges N rendered invoices (~30% degraded to
+  scanned quality via `make_scanned_variant(..., file_format="pdf")`,
+  specifically chosen over PNG/JPG so multi-page scanned invoices don't
+  lose pages) plus a few genuinely blank pages into one PDF via
+  `pymupdf.Document.insert_pdf`, with a matching `ledger.xlsx` carrying
+  ~5% planted total/subtotal discrepancies. `small=True` knob for fast
+  test iteration, same reasoning as `generate_dataset.py`'s own
+  `--small`. Wired into `generate_dataset.py --bundle`, replacing the
+  M2-era `NotImplementedError` stub.
+- `eval/labels_schema.py` (modified): added `BundleInvoiceLabel`/
+  `BundleLabels` (page-range ground truth the dataset's own
+  `InvoiceLabel` has no notion of, since every dataset invoice is
+  already its own standalone file).
+- `eval/benchmark_metrics.py` (new): pure, unit-tested scoring --
+  `values_match` (Decimal-equal for amounts, fuzzy-ratio>=95 for
+  strings), `FieldAccuracyResult` (per-field accuracy + hallucination
+  rate), `score_line_items`/`score_validation_rule`/
+  `score_segmentation_boundaries`/`score_cross_verify_discrepancies`
+  (all return a shared `PrecisionRecall` dataclass), `percentile`
+  (nearest-rank, no numpy dependency).
+- `eval/run_benchmark.py` (new): the first script in this repo calling
+  the real running backend over actual HTTP (`httpx.AsyncClient`), not
+  an in-process ASGI transport. Uploads the dataset + bundle through
+  the public API in rate-limit-respecting batches, polls to terminal
+  status, scores against ground truth via `benchmark_metrics.py`,
+  writes `docs/eval_results.json` + `docs/evaluation_report.md`.
+- `eval/tests/test_bundle.py`, `eval/tests/test_benchmark_metrics.py`
+  (new): 9 + 18 tests respectively, all against constructed fixtures
+  or a small/fast bundle, no live stack needed for either file.
+- `backend/tests/integration/test_stats_api.py` (modified): extended to
+  assert the new stats fields, including a real assertion that a
+  plain heuristic-only document counts toward
+  `documents_resolved_without_llm`.
+- `Makefile` (modified): `bundle`/`benchmark` targets now call the real
+  scripts instead of printing "not implemented yet."
+
+### What the human (owner) should verify independently
+- Run the real, full-size 1,000-page bundle (`make bundle`, no flags)
+  and the full benchmark against it -- only the `--small` reduced
+  bundle was exercised this session, for fast iteration under time
+  pressure. Real timing/throughput numbers at full scale are still
+  unmeasured.
+- Run the optional 1-vs-2-vs-4 `CPU_WORKER_CONCURRENCY` scaling
+  comparison SPEC calls out -- mechanically ready, not executed.
+- Decide what to do about the held-out test-split (D/E) extraction
+  defects the benchmark surfaced -- deliberately not fixed this
+  milestone, see PROGRESS.md's known limitations and decisions log.
+- Root-cause why `empty.csv` scored as a false negative in the
+  corrupt-set correct-rejection metric in one benchmark run.
+
+### Bugs found during this milestone
+1. Upload batching needed to respect M10's real `10/minute` per-API-
+   key rate limit -- an early version of the benchmark uploaded one
+   file per request and immediately hit `429 Too Many Requests` on a
+   14-file small dataset. Fixed by batching up to
+   `MAX_FILES_PER_UPLOAD_REQUEST` (50, mirroring the backend's own
+   `max_files_per_request` default) files into one multipart request.
+2. `_score_corrupt_set` silently matched zero corrupt files: its
+   lookup dict was keyed by `o.label.relative_path` for every outcome,
+   but corrupt-set outcomes have `label=None` (they're not labeled
+   invoices) -- every one of them collapsed onto the single dict key
+   `None`, so only the last corrupt file in each batch survived the
+   lookup. Fixed by adding a real `source_filename` field to
+   `DocumentOutcome`, populated from the actual uploaded path at every
+   construction site, independent of whether a label exists.
+3. `CorruptFileLabel.relative_path` is relative to the `corrupt/`
+   subdirectory `build_corrupt_set` writes into
+   (`generate_dataset.py` calls `build_corrupt_set(out_dir / "corrupt")`),
+   not to `dataset_dir` directly -- `run_benchmark.py` was the first
+   code anywhere in this repo to actually resolve that path from
+   outside `generate_dataset.py`'s own call site, and it silently
+   missed every corrupt file as a result (resolved against the wrong
+   base directory, so `Path.is_file()` was always False and
+   `_upload_batch`'s own `existing` filter quietly dropped them -- no
+   exception, no error, just zero corrupt files ever uploaded).
+4. `benchmark_metrics.py`'s own `_as_decimal` helper had the exact
+   same bare-`Decimal()`-on-a-comma bug fixed in the product's own
+   `grounding.py`/`tasks.py` during M14 -- caught by a unit test
+   (`test_values_match_amount_fields_compare_as_decimal_ignoring_formatting`)
+   before a single real benchmark number was trusted, rather than
+   discovered live against the real stack the way the M14 instances
+   were. A good argument for writing the scoring logic's own tests
+   before the first live run, not after.
+5. `GET /api/stats`-sourced cost/token numbers are a running aggregate
+   over every document the backend has ever ingested, not scoped to
+   the current benchmark run -- an early report version divided this
+   all-time count by the current run's document count, producing a
+   nonsensical "75/15" ratio. Fixed by labeling the section explicitly
+   as all-time and dividing by the stats response's own
+   `total_documents`, not the run's local count.

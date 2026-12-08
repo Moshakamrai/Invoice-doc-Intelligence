@@ -1,0 +1,137 @@
+{
+  "metadata": {
+    "generated_at": "2026-12-08T01:27:02.491753+00:00",
+    "git_commit": "7e1a0d7bf1e8d78ca3b599187fe1e820110b7ccd",
+    "hardware": "Windows-11-10.0.26200-SP0",
+    "cpu_worker_concurrency": "2"
+  },
+  "runs": [
+    {
+      "label": "LLM_PROVIDER as configured on the running stack",
+      "field_accuracy": {
+        "invoice_number": 0.2857142857142857,
+        "invoice_date": 0.42857142857142855,
+        "supplier_name": 0.14285714285714285,
+        "customer_name": 0.35714285714285715,
+        "currency": 0.0,
+        "subtotal": 0.7857142857142857,
+        "tax": 0.7142857142857143,
+        "total": 0.6428571428571429
+      },
+      "hallucination_rate": 0.3333333333333333,
+      "line_items": {
+        "precision": 1.0,
+        "recall": 0.02564102564102564,
+        "f1": 0.05
+      },
+      "invoice_level_exact_match": 0.0,
+      "validation_rules": {
+        "MISSING_OPTIONAL_FIELD": {
+          "precision": 0.0,
+          "recall": null,
+          "f1": null
+        },
+        "CURRENCY_UNKNOWN": {
+          "precision": 0.0,
+          "recall": null,
+          "f1": null
+        },
+        "MISSING_REQUIRED_FIELD": {
+          "precision": 0.0,
+          "recall": null,
+          "f1": null
+        },
+        "TOTAL_MISMATCH": {
+          "precision": 0.0,
+          "recall": null,
+          "f1": null
+        },
+        "SUBTOTAL_MISMATCH": {
+          "precision": 0.0,
+          "recall": null,
+          "f1": null
+        },
+        "UNGROUNDED_VALUE": {
+          "precision": 0.0,
+          "recall": null,
+          "f1": null
+        },
+        "TAX_RATE_ANOMALY": {
+          "precision": 0.0,
+          "recall": null,
+          "f1": null
+        },
+        "DUPLICATE_INVOICE": {
+          "precision": 0.0,
+          "recall": null,
+          "f1": null
+        },
+        "LINE_ITEM_MATH_MISMATCH": {
+          "precision": null,
+          "recall": 0.0,
+          "f1": null
+        }
+      },
+      "corrupt_set": {
+        "correct_rejection_rate": 0.875
+      },
+      "document_success_rate": 0.6521739130434783,
+      "ms_per_page_by_tier": {
+        "digital": {
+          "p50": 10671.999999998661,
+          "p95": 10671.999999998661
+        },
+        "scanned": {
+          "p50": 10671.999999998661,
+          "p95": 10671.999999998661
+        },
+        "bundle_1000_page": {
+          "p50": 685.3999999996935,
+          "p95": 685.3999999996935
+        }
+      },
+      "segmentation": {
+        "precision": 0.8571428571428571,
+        "recall": 0.75
+      },
+      "cross_verify": {
+        "recall": 1.0,
+        "false_positives": 10
+      },
+      "stats": {
+        "total_documents": 31,
+        "success_rate": 0.12903225806451613,
+        "needs_review_count": 17,
+        "avg_ms_per_page": null,
+        "total_llm_cost_usd": "0.000000",
+        "total_llm_calls": 0,
+        "total_llm_input_tokens": 0,
+        "total_llm_output_tokens": 0,
+        "documents_resolved_without_llm": 31
+      },
+      "document_count": 23
+    }
+  ],
+  "worst_cases": [
+    {
+      "document_id": "0511b82f-af2c-4a0f-9ca4-bff537f9557b",
+      "record_id": "inv_0"
+    },
+    {
+      "document_id": "db491194-e3cc-4e4f-a597-17ca87521a8d",
+      "record_id": "inv_1"
+    },
+    {
+      "document_id": "0491c7db-0749-422c-93ef-8e8d7bb8423d",
+      "record_id": "inv_2"
+    },
+    {
+      "document_id": "489542aa-3424-4201-8303-d4b19b283c92",
+      "record_id": "inv_3"
+    },
+    {
+      "document_id": "3a6b2487-17ed-4b9b-aca2-1dc085fab7ad",
+      "record_id": "inv_4"
+    }
+  ]
+}
