@@ -3,7 +3,7 @@
 Claude Code updates this file at the end of every milestone. The owner reads it before each session.
 
 ## Current milestone
-M14 (M1-M13 complete)
+M15 (M1-M14 complete)
 
 ## Milestones
 - [x] M1 Skeleton: compose, config, models, Alembic 0001, health/ready, Celery queues, Next.js shell + proxy, Makefile
@@ -19,7 +19,7 @@ M14 (M1-M13 complete)
 - [x] M11 Frontend: dashboard, upload, live queue
 - [x] M12 Frontend: inspector
 - [x] M13 Frontend: cross-verify + search
-- [ ] M14 Demo seed + CI + README draft (§16, §18)
+- [x] M14 Demo seed + CI + README draft (§16, §18)
 - [ ] M15 Full benchmark incl. 1,000-page bundle + evaluation report (§17)
 - [ ] M16 Docs, AI log, final review, fresh-clone test
 
