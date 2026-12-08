@@ -1,6 +1,8 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { ZoomIn, ZoomOut, Maximize2 } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import {
   getDocumentPage,
   pageImageUrl,
@@ -38,6 +40,18 @@ function buildBboxFieldIndex(invoice: InvoiceDetail | null): Map<string, string>
   return index;
 }
 
+const MIN_ZOOM = 1;
+const MAX_ZOOM = 6;
+const ZOOM_STEP_FACTOR = 1.3; // per wheel notch or click-to-zoom step
+
+// Small, fixed-size fields (an invoice number, a date, a dollar amount)
+// render at normal page resolution with no way to get closer -- SPEC's
+// 150 DPI source image has real pixel detail to zoom into, but the
+// viewer never exposed any way to do so before this. Scroll-to-zoom
+// (centered on the cursor) and click-to-zoom-in on empty page area are
+// implemented with a plain CSS transform on a wrapper div, not a new
+// dependency -- no library in package.json already does this, and the
+// interaction is simple enough not to need one.
 function PdfPageView({
   documentId,
   page,
@@ -60,49 +74,183 @@ function PdfPageView({
     ? focusedMeta.page === page.page_number
     : false;
 
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [zoom, setZoom] = useState(1);
+  // Origin is the point (in 0..1 fractions of the page) currently
+  // pinned under the container's center -- scaling and panning are
+  // both expressed as "keep this fraction of the page centered."
+  const [origin, setOrigin] = useState({ x: 0.5, y: 0.5 });
+  const isPanning = useRef(false);
+  const panStart = useRef({ x: 0, y: 0, originX: 0.5, originY: 0.5 });
+
+  // Reset zoom/pan whenever the page itself changes (switching pages
+  // shouldn't carry over a zoomed-in view of a different page).
+  useEffect(() => {
+    setZoom(1);
+    setOrigin({ x: 0.5, y: 0.5 });
+  }, [page.page_number]);
+
+  function clampOrigin(x: number, y: number, z: number) {
+    // At zoom z, the visible window covers 1/z of the page in each
+    // axis -- the origin can't move so far that the window would show
+    // past the page's own edge.
+    const half = 1 / z / 2;
+    return {
+      x: Math.min(1 - half, Math.max(half, x)),
+      y: Math.min(1 - half, Math.max(half, y)),
+    };
+  }
+
+  function zoomAt(clientX: number, clientY: number, factor: number) {
+    const el = containerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    // Where the cursor/click sits as a 0..1 fraction of the page,
+    // given the current zoom/origin -- the point that should stay
+    // fixed under the cursor as zoom changes.
+    const fracX = (clientX - rect.left) / rect.width;
+    const fracY = (clientY - rect.top) / rect.height;
+    const pageX = origin.x + (fracX - 0.5) / zoom;
+    const pageY = origin.y + (fracY - 0.5) / zoom;
+
+    setZoom((z) => {
+      const nextZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, z * factor));
+      setOrigin(clampOrigin(pageX, pageY, nextZoom));
+      return nextZoom;
+    });
+  }
+
+  function handleWheel(e: React.WheelEvent<HTMLDivElement>) {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? ZOOM_STEP_FACTOR : 1 / ZOOM_STEP_FACTOR;
+    zoomAt(e.clientX, e.clientY, factor);
+  }
+
+  function handleImageClick(e: React.MouseEvent<HTMLDivElement>) {
+    // A click that landed on a labeled field box already triggered
+    // onFocusField via the SVG rect's own onClick (which fires before
+    // this div-level handler in capture order is irrelevant here since
+    // both are click handlers -- React still calls both, so zoom-in
+    // happens in addition to focusing, which reads naturally as "jump
+    // to and zoom in on the field I just clicked").
+    if (zoom >= MAX_ZOOM) return;
+    zoomAt(e.clientX, e.clientY, ZOOM_STEP_FACTOR * 1.4);
+  }
+
+  function handlePointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    if (zoom <= MIN_ZOOM) return;
+    isPanning.current = true;
+    panStart.current = { x: e.clientX, y: e.clientY, originX: origin.x, originY: origin.y };
+    (e.target as Element).setPointerCapture(e.pointerId);
+  }
+
+  function handlePointerMove(e: React.PointerEvent<HTMLDivElement>) {
+    if (!isPanning.current) return;
+    const el = containerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const dx = (e.clientX - panStart.current.x) / rect.width / zoom;
+    const dy = (e.clientY - panStart.current.y) / rect.height / zoom;
+    const next = clampOrigin(panStart.current.originX - dx, panStart.current.originY - dy, zoom);
+    setOrigin(next);
+  }
+
+  function handlePointerUp() {
+    isPanning.current = false;
+  }
+
+  function resetZoom() {
+    setZoom(1);
+    setOrigin({ x: 0.5, y: 0.5 });
+  }
+
+  // Translate+scale so that `origin` stays centered in the viewport at
+  // the current zoom level.
+  const transform = `scale(${zoom}) translate(${(0.5 - origin.x) * 100}%, ${(0.5 - origin.y) * 100}%)`;
+
   return (
-    <div className="relative w-full">
-      {/* eslint-disable-next-line @next/next/no-img-element -- server-rendered page PNG, not a static asset Next can optimize */}
-      <img
-        src={pageImageUrl(documentId, page.page_number)}
-        alt={`Page ${page.page_number}`}
-        className="w-full rounded border"
-      />
-      <svg
-        viewBox="0 0 1 1"
-        preserveAspectRatio="none"
-        className="absolute inset-0 h-full w-full"
+    <div className="flex flex-col gap-2">
+      <div className="flex items-center justify-end gap-1">
+        <Button size="icon-sm" variant="outline" onClick={() => zoomAt(0, 0, 1 / ZOOM_STEP_FACTOR)}>
+          <ZoomOut className="size-3.5" />
+        </Button>
+        <span className="min-w-12 text-center text-xs text-muted-foreground">
+          {Math.round(zoom * 100)}%
+        </span>
+        <Button size="icon-sm" variant="outline" onClick={() => zoomAt(0, 0, ZOOM_STEP_FACTOR)}>
+          <ZoomIn className="size-3.5" />
+        </Button>
+        <Button size="icon-sm" variant="outline" onClick={resetZoom} title="Reset zoom">
+          <Maximize2 className="size-3.5" />
+        </Button>
+      </div>
+      <div
+        ref={containerRef}
+        className={`relative w-full overflow-hidden rounded border ${
+          zoom > MIN_ZOOM ? "cursor-grab active:cursor-grabbing" : "cursor-zoom-in"
+        }`}
+        onWheel={handleWheel}
+        onClick={handleImageClick}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerLeave={handlePointerUp}
       >
-        {page.layout_blocks.map((block, i) => {
-          const fieldName = bboxFieldIndex.get(block.bbox.join(","));
-          const [x1, y1, x2, y2] = block.bbox;
-          return (
-            <rect
-              key={i}
-              x={x1}
-              y={y1}
-              width={x2 - x1}
-              height={y2 - y1}
-              className={fieldName ? "cursor-pointer" : ""}
-              fill="transparent"
-              stroke={fieldName ? "oklch(0.6 0.15 250 / 0.4)" : "transparent"}
-              strokeWidth={0.002}
-              onClick={fieldName ? () => onFocusField(fieldName) : undefined}
-            />
-          );
-        })}
-        {focusedOnThisPage && focusedBbox && (
-          <rect
-            x={focusedBbox[0]}
-            y={focusedBbox[1]}
-            width={focusedBbox[2] - focusedBbox[0]}
-            height={focusedBbox[3] - focusedBbox[1]}
-            fill="oklch(0.75 0.18 70 / 0.25)"
-            stroke="oklch(0.65 0.2 70)"
-            strokeWidth={0.004}
+        <div
+          className="relative w-full origin-center transition-transform duration-100 ease-out"
+          style={{ transform }}
+        >
+          {/* eslint-disable-next-line @next/next/no-img-element -- server-rendered page PNG, not a static asset Next can optimize */}
+          <img
+            src={pageImageUrl(documentId, page.page_number)}
+            alt={`Page ${page.page_number}`}
+            className="w-full select-none"
+            draggable={false}
           />
-        )}
-      </svg>
+          <svg
+            viewBox="0 0 1 1"
+            preserveAspectRatio="none"
+            className="absolute inset-0 h-full w-full"
+          >
+            {page.layout_blocks.map((block, i) => {
+              const fieldName = bboxFieldIndex.get(block.bbox.join(","));
+              const [x1, y1, x2, y2] = block.bbox;
+              return (
+                <rect
+                  key={i}
+                  x={x1}
+                  y={y1}
+                  width={x2 - x1}
+                  height={y2 - y1}
+                  className={fieldName ? "cursor-pointer" : ""}
+                  fill="transparent"
+                  stroke={fieldName ? "oklch(0.6 0.15 250 / 0.4)" : "transparent"}
+                  strokeWidth={0.002}
+                  onClick={
+                    fieldName
+                      ? (e) => {
+                          e.stopPropagation();
+                          onFocusField(fieldName);
+                        }
+                      : undefined
+                  }
+                />
+              );
+            })}
+            {focusedOnThisPage && focusedBbox && (
+              <rect
+                x={focusedBbox[0]}
+                y={focusedBbox[1]}
+                width={focusedBbox[2] - focusedBbox[0]}
+                height={focusedBbox[3] - focusedBbox[1]}
+                fill="oklch(0.75 0.18 70 / 0.25)"
+                stroke="oklch(0.65 0.2 70)"
+                strokeWidth={0.004}
+              />
+            )}
+          </svg>
+        </div>
+      </div>
     </div>
   );
 }
