@@ -28,10 +28,13 @@ API_KEY = "dev-local-key"
 POLL_INTERVAL_S = 1
 POLL_TIMEOUT_S = 120
 
-pytestmark = pytest.mark.skipif(
-    os.environ.get("OLLAMA_LIVE_TEST") != "1",
-    reason="live Ollama test -- set OLLAMA_LIVE_TEST=1 and LLM_PROVIDER=ollama to run",
-)
+pytestmark = [
+    pytest.mark.live,
+    pytest.mark.skipif(
+        os.environ.get("OLLAMA_LIVE_TEST") != "1",
+        reason="live Ollama test -- set OLLAMA_LIVE_TEST=1 and LLM_PROVIDER=ollama to run",
+    ),
+]
 
 
 @pytest.fixture

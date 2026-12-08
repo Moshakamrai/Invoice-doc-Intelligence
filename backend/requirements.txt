@@ -64,5 +64,6 @@ wrapt==2.5.2         # transitive dep of deprecated (pinned explicitly)
 # --- Dev / test -------------------------------------------------------------------
 pytest==9.2.0
 pytest-asyncio==1.5.0
+pytest-cov==7.1.0    # CI coverage reporting (M14)
 httpx==0.29.0
 ruff==0.17.6
