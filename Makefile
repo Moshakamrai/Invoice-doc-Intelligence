@@ -31,7 +31,7 @@ dataset:
 	python -m eval.generate_dataset --seed 42 --out data/eval
 
 bundle:
-	@echo "1000-page bundle generator not implemented yet (M15)"
+	python -m eval.generate_dataset --bundle --seed 42 --out data/eval
 
 benchmark:
-	@echo "benchmark runner not implemented yet (M15)"
+	python -m eval.run_benchmark --out docs

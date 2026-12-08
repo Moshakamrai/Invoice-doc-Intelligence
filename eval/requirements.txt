@@ -20,6 +20,8 @@ filetype==1.2.0         # magic-byte detection for corrupt/edge-case test files
 
 # --- Shared with backend ------------------------------------------------------
 pydantic==2.14.4
+httpx==0.29.0           # M15's run_benchmark.py -- real HTTP client against the live stack
+rapidfuzz==3.14.7       # M15's benchmark_metrics.py -- mirrors backend's string-match threshold
 
 # --- Test running --------------------------------------------------------------
 pytest==9.2.0
