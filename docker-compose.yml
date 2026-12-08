@@ -60,7 +60,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    command: celery -A app.workers.celery_app worker -Q cpu -B --concurrency=2 --loglevel=INFO
+    command: celery -A app.workers.celery_app worker -Q cpu -B --concurrency=${CPU_WORKER_CONCURRENCY:-2} --loglevel=INFO
     env_file:
       - .env
     environment:
