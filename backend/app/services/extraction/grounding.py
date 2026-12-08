@@ -8,7 +8,6 @@ source is not a value.
 
 import re
 from dataclasses import dataclass
-from decimal import Decimal
 
 from rapidfuzz import fuzz
 
@@ -72,11 +71,19 @@ def _value_follows_from_evidence(
     says, not just that the evidence exists somewhere in the text."""
     if field_name in AMOUNT_FIELDS:
         evidence_value, _ = parse_amount(evidence)
-        try:
-            proposed_value = Decimal(value)
-        except Exception:
-            return False, 0.0
-        return evidence_value is not None and evidence_value == proposed_value, 100.0
+        # `value` is the same kind of as-printed-in-the-document string as
+        # `evidence` (e.g. "4,817.87") -- parse_amount, not a bare
+        # Decimal(value), the same way evidence is parsed just above.
+        # Found live: a bare Decimal() raises InvalidOperation on any
+        # thousands-separator comma, caught by the broad except below and
+        # silently rejecting every correctly-extracted amount >= 1000.
+        proposed_value, _ = parse_amount(value)
+        return (
+            evidence_value is not None
+            and proposed_value is not None
+            and evidence_value == proposed_value,
+            100.0,
+        )
     if field_name in DATE_FIELDS:
         evidence_date, _ = parse_date(evidence, date_order)
         return evidence_date is not None and evidence_date.isoformat() == value, 100.0

@@ -166,6 +166,14 @@ def _is_line_item_header_word(word: WordBox, words: list[WordBox]) -> bool:
     TOTAL_LABELS just as readily as the invoice's own "Total Due:" line,
     and layout_blocks tokens aren't guaranteed to be in reading order, so
     the table header can be found first (verified live)."""
+    prev_word = _left_neighbor_on_same_line(word, words)
+    if prev_word is None:
+        return False
+    phrase = normalize_label(f"{prev_word.text} {word.text}")
+    return any(phrase in synonyms for synonyms in _LINE_ITEM_COLUMN_SYNONYMS.values())
+
+
+def _left_neighbor_on_same_line(word: WordBox, words: list[WordBox]) -> WordBox | None:
     same_line = [
         w
         for w in words
@@ -173,22 +181,71 @@ def _is_line_item_header_word(word: WordBox, words: list[WordBox]) -> bool:
     ]
     left_neighbors = [w for w in same_line if w.bbox[2] <= word.bbox[0]]
     if not left_neighbors:
+        return None
+    return max(left_neighbors, key=lambda w: w.bbox[2])
+
+
+def _right_neighbor_on_same_line(word: WordBox, words: list[WordBox]) -> WordBox | None:
+    same_line = [
+        w
+        for w in words
+        if w is not word and _vertical_overlap_fraction(word, w) > _SAME_LINE_OVERLAP_THRESHOLD
+    ]
+    right_neighbors = [w for w in same_line if w.bbox[0] >= word.bbox[2]]
+    if not right_neighbors:
+        return None
+    return min(right_neighbors, key=lambda w: w.bbox[0])
+
+
+def _is_subtotal_continuation_word(word: WordBox, words: list[WordBox]) -> bool:
+    """True if `word` is the second token of "Sub Total" (SUBTOTAL_LABELS),
+    checked the same way _is_line_item_header_word checks for a column
+    header -- without this, "Total" alone matches TOTAL_LABELS before the
+    search ever reaches the invoice's own "Total"/"Balance Due" line,
+    since "Sub"+"Total" render as two separate tokens and layout_blocks
+    order isn't guaranteed to put the real total label first (verified
+    live: a real generated invoice with "Sub Total" as its subtotal
+    label had its total field grounded against the subtotal's own value
+    instead, rejected by the grounding verifier as UNGROUNDED_VALUE
+    rather than silently wrong -- but the real total then showed as
+    entirely missing)."""
+    prev_word = _left_neighbor_on_same_line(word, words)
+    if prev_word is None:
         return False
-    prev_word = max(left_neighbors, key=lambda w: w.bbox[2])
     phrase = normalize_label(f"{prev_word.text} {word.text}")
-    return any(phrase in synonyms for synonyms in _LINE_ITEM_COLUMN_SYNONYMS.values())
+    return any(phrase == normalize_label(label) for label in SUBTOTAL_LABELS)
+
+
+def _starts_two_token_label(word: WordBox, words: list[WordBox], target_labels: tuple[str, ...]) -> bool:
+    """True if `word` is the FIRST token of a two-token label phrase (e.g.
+    "Balance" in "Balance Due") -- as opposed to _two_token_label_match,
+    which only confirms `word` is part of such a phrase either way. The
+    label search must anchor on the first token specifically, so
+    _is_label_continuation (which already knows how to skip a second
+    word that completes a multi-word label) sees the right-hand "Due"
+    token as a continuation of the "Balance" anchor rather than a second,
+    independent anchor in its own right."""
+    next_word = _right_neighbor_on_same_line(word, words)
+    if next_word is None:
+        return False
+    phrase = normalize_label(f"{word.text} {next_word.text}")
+    return any(phrase == normalize_label(label) for label in target_labels)
 
 
 def _find_label_token(words: list[WordBox], labels: tuple[str, ...]) -> WordBox | None:
     """Finds the first token (in reading order) whose text matches one of
-    `labels`. A label spanning multiple tokens (e.g. "Invoice", "#") is
-    matched by checking each token individually against the normalized
-    label set -- good enough for the single-word labels this dataset
-    actually uses; multi-word label phrases are matched via substring on
-    the token itself when the renderer keeps them as one token. Tokens
-    that are part of a line-item table's column header are excluded."""
+    `labels`, either on its own or as the first half of a two-token label
+    phrase split across tokens (e.g. "Balance" + "Due" -- confirmed live:
+    PyMuPDF/pdfplumber render "Balance Due" as two separate tokens, and
+    without this, `total` came back null end-to-end for any document
+    using that label, since no single token in "Balance Due" matches
+    TOTAL_LABELS on its own). Tokens that are part of a line-item table's
+    column header, or the second half of a "Sub Total"-style competing
+    label, are excluded."""
     for word in words:
-        if find_label_match(word.text, labels) is not None and not _is_line_item_header_word(word, words):
+        if _is_line_item_header_word(word, words) or _is_subtotal_continuation_word(word, words):
+            continue
+        if find_label_match(word.text, labels) is not None or _starts_two_token_label(word, words, labels):
             return word
     return None
 

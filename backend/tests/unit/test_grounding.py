@@ -79,6 +79,18 @@ def test_value_does_not_match_evidence_is_rejected(settings):
     assert result.proposed == "999.99"
 
 
+def test_amount_with_thousands_separator_comma_is_accepted(settings):
+    # A bare Decimal(value) raises InvalidOperation on the comma in
+    # "4,817.87" and was silently caught, rejecting every correctly
+    # extracted amount >= 1000. parse_amount must be used for the
+    # proposed value, the same way it's already used for evidence.
+    page = FakePage(1, "Total Due: $4,817.87", layout_blocks=[_block("$4,817.87", 0.70, 0.80, 0.85, 0.83)])
+    result = verify_field("total", Field(value="4,817.87", evidence="$4,817.87", page=1), [page], settings)
+    assert result.rejected is False
+    assert result.value == "4,817.87"
+    assert result.match_score == 100.0
+
+
 def test_date_value_must_match_evidence_date():
     settings = Settings(date_order="MDY")
     page = FakePage(1, "Date: 03/04/2026")

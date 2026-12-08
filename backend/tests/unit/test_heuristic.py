@@ -148,6 +148,57 @@ def test_total_label_not_confused_with_line_total_table_header():
     assert result.extraction.total.value == "482.50"
 
 
+def test_total_label_not_confused_with_sub_total_label():
+    # "Sub" + "Total" render as two separate tokens (confirmed live
+    # against a real generated invoice) -- the second token, "Total",
+    # must not be mistaken for the invoice's own plain "Total" label just
+    # because it matches TOTAL_LABELS on its own. Caught building the
+    # M14 demo seed: the real total was grounded against the subtotal's
+    # value instead and then rejected by the grounding verifier as
+    # UNGROUNDED_VALUE, leaving `total` null end to end.
+    page = FakePage(
+        1,
+        "Sub Total 5,841.20\nVAT 549.07\nTotal 6,390.27",
+        layout_blocks=[
+            _block("Sub", 0.50, 0.70, 0.55, 0.73),
+            _block("Total", 0.555, 0.70, 0.62, 0.73),
+            _block("5,841.20", 0.65, 0.70, 0.75, 0.73),
+            _block("VAT", 0.50, 0.75, 0.56, 0.78),
+            _block("549.07", 0.65, 0.75, 0.75, 0.78),
+            _block("Total", 0.50, 0.80, 0.58, 0.83),
+            _block("6,390.27", 0.65, 0.80, 0.75, 0.83),
+        ],
+    )
+    result = extract([page], pdf_path=None)
+    assert result.extraction.total.value == "6,390.27"
+
+
+def test_total_label_found_when_split_across_two_tokens_balance_due():
+    # "Balance" + "Due" render as two separate tokens (confirmed live
+    # against a real generated invoice) -- neither token alone matches
+    # any entry in TOTAL_LABELS, so without multi-token label matching
+    # `total` came back null end-to-end for every document using this
+    # label. Caught verifying the M14 demo seed after fixing the
+    # Sub-Total collision and comma-parsing bugs: clean_invoice_medsupply
+    # .pdf's real label is "Balance Due", not plain "Total".
+    page = FakePage(
+        1,
+        "Sub Total 5,841.20\nVAT 549.07\nBalance Due 6,390.27",
+        layout_blocks=[
+            _block("Sub", 0.50, 0.70, 0.55, 0.73),
+            _block("Total", 0.555, 0.70, 0.62, 0.73),
+            _block("5,841.20", 0.65, 0.70, 0.75, 0.73),
+            _block("VAT", 0.50, 0.75, 0.56, 0.78),
+            _block("549.07", 0.65, 0.75, 0.75, 0.78),
+            _block("Balance", 0.50, 0.80, 0.58, 0.83),
+            _block("Due", 0.585, 0.80, 0.62, 0.83),
+            _block("6,390.27", 0.65, 0.80, 0.75, 0.83),
+        ],
+    )
+    result = extract([page], pdf_path=None)
+    assert result.extraction.total.value == "6,390.27"
+
+
 def test_ocr_page_line_items_extracted_via_y_clustering_and_header_mapping():
     page = FakePage(
         1,

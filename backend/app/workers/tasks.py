@@ -10,7 +10,7 @@ import math
 import os
 import uuid
 from datetime import UTC, date, datetime, timedelta
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal
 
 import numpy as np
 import pymupdf
@@ -34,6 +34,7 @@ from app.models import (
 )
 from app.services import embeddings, progress, segmenter, spreadsheet, validator
 from app.services.extraction import grounding, heuristic, labels, llm, merge
+from app.services.extraction import parsing as extraction_parsing
 from app.services.router_ocr import route_page
 from app.workers.celery_app import celery_app
 
@@ -317,12 +318,19 @@ def _finalize_no_invoices(document_id: str, batch_id: str | None) -> None:
 
 
 def _decimal_or_none(value: str | None) -> Decimal | None:
+    """Parses an as-printed amount string ("4,817.87") into a Decimal.
+    Must go through parse_amount, not a bare Decimal(value) -- the
+    thousands-separator comma raises InvalidOperation, which the old
+    bare-Decimal version's except silently swallowed, nulling every
+    extracted amount >= 1000 at the final DB-persist step even after
+    grounding had already verified it correctly (found live while
+    verifying the M14 demo seed's clean_invoice_medsupply.pdf: its total
+    showed status="ok" with the right evidence in field_metadata, yet
+    persisted as NULL in extracted_invoices.total)."""
     if value is None:
         return None
-    try:
-        return Decimal(value)
-    except InvalidOperation:
-        return None
+    parsed, _ = extraction_parsing.parse_amount(value)
+    return parsed
 
 
 def _date_or_none(value: str | None) -> date | None:
