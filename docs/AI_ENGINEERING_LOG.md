@@ -1581,3 +1581,138 @@ comparing the script's behavior against a known-correct manual request.
    nonsensical "75/15" ratio. Fixed by labeling the section explicitly
    as all-time and dividing by the stats response's own
    `total_documents`, not the run's local count.
+
+## Real-invoice extraction bug fixes (post-M15)
+
+### Tools used
+Claude Code (Sonnet 5). Real word-level bboxes extracted directly from
+two real PDF invoices the user supplied (via `pymupdf.get_text("words")`
+inside the running backend container) were used to root-cause every
+bug and build every regression test's fixture coordinates -- no
+synthetic guesses, confirmed by replicating the exact buggy behavior
+against the real document before writing a single line of fix code.
+
+### Prompts used (paraphrased, in order)
+1. User reported 5 specific extraction defects from uploading two real
+   modern two-column invoice PDFs through the dashboard: `invoice_date`,
+   `tax`, `currency` null; `supplier_name`/`customer_name` containing
+   merged garbage from a neighboring column. Asked to also check "why
+   it fell back to HEURISTIC instead of LLM."
+2. Plan mode: read `.env`/`get_settings()` live first -- confirmed
+   `LLM_PROVIDER=none` is this project's own deliberate, documented
+   default (no paid LLM credits), not a fallback or bug. Said so
+   plainly rather than building a fix for a problem that didn't exist.
+   Root-caused all 5 real bugs against the actual PDF's own word bboxes
+   before writing the plan (confirmed exact mechanism for each, not
+   assumed from the symptom alone).
+3. `AskUserQuestion`: `group_words_into_lines` is shared by prose-line
+   reconstruction (needs the new gap check) and OCR table-row grouping
+   (needs no gap limit) -- 2 existing tests broke when a universal
+   threshold was tried. User chose a parameterized function over a
+   loosened universal threshold.
+4. Mid-implementation, verifying the false-friend label fix against the
+   real invoice exposed that fixing label-anchoring alone wasn't
+   sufficient -- date/tax values were anchored correctly but still
+   wrong (single-token value capture, a design gap the eval dataset's
+   own single-token-ISO-date fixtures never exercised). `AskUserQuestion`
+   offered fixing it now vs. flagging as a follow-up; user chose to fix
+   it now, same pass.
+5. Fixing D1's column-bleed bug then exposed a 6th, distinct bug:
+   `customer_name`'s next-line anchor logic has no column awareness, so
+   it started grabbing a neighboring column's own header once D1 made
+   the merged line split correctly. `AskUserQuestion` again offered
+   fix-now vs. flag-and-defer; user chose fix-now.
+6. User interjected mid-session asking about git/push status (addressed
+   directly: everything is committed locally, nothing pushed, no
+   remote configured) and continued the fix.
+
+### What the AI produced
+- `backend/app/services/layout.py` (modified): `group_words_into_lines`
+  gained an optional `max_horizontal_gap_in_word_heights` parameter
+  (default `None`, preserving existing table-row-grouping behavior) and
+  a real bug fix within the gap-check itself -- comparing a new word
+  against only the line's rightmost-so-far word (instead of its nearest
+  neighbor in either direction) measured a meaningless negative "gap"
+  for a word sorted into the line from the left (a real ordering
+  artifact: the outer sort is by `(y, x)`, so a right-column word with
+  a marginally smaller y1 can be visited and placed first) and always
+  accepted it -- caught live, not merely reasoned about, by tracing the
+  exact algorithm step by step against the real invoice's own merged
+  line.
+- `backend/app/services/router_ocr.py` (modified): passes the new real
+  threshold (`PROSE_MAX_HORIZONTAL_GAP_IN_WORD_HEIGHTS = 2.5`, moved to
+  `layout.py` as the shared single source of truth) for its own prose
+  `raw_text` reconstruction call site.
+- `backend/app/services/extraction/labels.py` (modified): added
+  `TAX_LABEL_FALSE_FRIENDS = ("tax id",)`,
+  `DATE_LABEL_FALSE_FRIENDS = ("due date",)`, `CURRENCY_LABELS =
+  ("Currency",)`.
+- `backend/app/services/extraction/heuristic.py` (modified):
+  generalized `_is_subtotal_continuation_word` into
+  `_is_false_friend_continuation_word` (checks both left AND right
+  neighbors, not just left -- "Tax ID" has the bare label word
+  "Tax" as its FIRST word, the opposite shape from "Sub Total"'s
+  second-word case, caught live when the left-neighbor-only version
+  still resolved `tax` to the ID number); `_nearest_value_token` and
+  `_extract_labeled_field` now return/assemble a token SPAN instead of
+  a single token (multi-token date assembly via `_extend_date_value_span`,
+  parenthetical-qualifier skip for amount fields); `_extract_currency`
+  (new, real, label-anchored with a total-evidence fallback, replacing
+  a hardcoded null with a false "resolved during grounding/merge"
+  comment); `_extract_customer_name` rewritten to work on column-aware
+  `layout_blocks` word groups instead of plain `raw_text` lines.
+  `extract()` gained `date_order`/`dollar_sign_currency` keyword
+  params threaded from `workers/tasks.py`'s already-available
+  `Settings`.
+- `backend/tests/unit/test_layout.py` (new): 6 tests, including a
+  direct reproduction of the exact ordering bug found live.
+- `backend/tests/unit/test_heuristic.py` (modified): 8 new regression
+  tests, fixture coordinates taken directly from the real invoice's own
+  measured word bboxes.
+- `backend/tests/unit/test_labels.py` (modified): 3 new tests for the
+  new label/false-friend constants.
+- `backend/tests/unit/test_router_ocr.py` (modified): tightened one
+  existing test's artificially wide word gap to realistic prose
+  spacing, since that test's own fixture would otherwise now correctly
+  get split by the new threshold it was never designed to be measured
+  against.
+
+### What the human (owner) should verify independently
+- Decide whether to also fix `TOTAL_MISMATCH`'s blindness to a genuine
+  third charge (shipping) that's part of the real total but not
+  subtotal/tax -- found live while re-verifying the real invoice after
+  all 6 extraction bugs were fixed; a real, separate, pre-existing
+  validator gap, not touched this pass.
+- Test a date rendered day-first ("06 December 2026") against
+  `_extend_date_value_span` -- only verified against the real
+  invoices' own "Month DD, YYYY" order.
+
+### Bugs found during this pass
+1. **Column-bleed in `group_words_into_lines`**: purely vertical-
+   overlap-based line grouping merged two unrelated page columns
+   (supplier header / invoice-number block; Bill-To / Order-Summary
+   headers) into one run-on line whenever their rows happened to
+   vertically overlap, corrupting every `raw_text` consumer on any
+   genuinely multi-column digital page -- not just the two originally-
+   reported fields.
+2. **A second bug inside the fix for #1**: the gap check against only
+   the line's rightmost word (not its nearest neighbor in either
+   direction) produced a meaningless negative gap for a word sorted
+   into the line from the left due to a real y-sort ordering artifact,
+   silently defeating the new gap check for exactly the real-world case
+   it was built to catch.
+3. **"Tax ID" / "Due Date" false-friend label collisions**: the same
+   class of bug as the already-fixed "Sub Total" vs "Total" collision,
+   generalized to a bidirectional (not just left-neighbor) check once
+   "Tax ID"'s opposite word order was found live.
+4. **Single-token value capture couldn't handle a named-month date or
+   a parenthetical rate qualifier**: exposed only after fixing #3,
+   since the eval dataset's own fixtures never needed multi-token
+   values.
+5. **`currency` was dead code**: a hardcoded null with a comment
+   falsely claiming the value was resolved elsewhere; `parse_currency`
+   already existed, already worked, was simply never called.
+6. **`customer_name`'s column-blindness**: exposed only after fixing
+   #1 -- a genuinely different bug (next-line-in-sequence logic has no
+   column awareness) that was previously masked by the column-bleed bug
+   producing a differently, more obviously garbled wrong value.
